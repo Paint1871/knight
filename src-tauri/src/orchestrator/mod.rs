@@ -10,8 +10,10 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::providers::api::{complete_chat, ChatMessageInput};
-use crate::providers::cli::{run_cli_streaming, CliStreamEvent};
-use crate::state::{AgentRun, AgentStatus, AppState, UsageEntry};
+use crate::providers::cli::{build_augmented_path, run_cli_streaming, CliStreamEvent};
+use crate::state::{
+    AgentRun, AgentStatus, ApiProviderConfig, AppState, DiscoveredCli, KnightSettings, UsageEntry,
+};
 use crate::usage::{estimate_cost_usd, write_usage_json};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,6 +43,7 @@ pub struct KnightChatResponse {
     pub proposed_tasks: Vec<ProposedSubtask>,
     pub actions: Vec<KnightAction>,
     pub input_tokens: u64,
+    pub cached_tokens: u64,
     pub output_tokens: u64,
     pub duration_ms: u64,
     pub estimated_cost_usd: f64,
@@ -71,6 +74,7 @@ struct AgentActivityEvent {
     agent_id: String,
     activity: Option<String>,
     input_tokens: u64,
+    cached_tokens: u64,
     output_tokens: u64,
 }
 
@@ -98,6 +102,55 @@ pub fn sanitize_slug(raw: &str) -> String {
         format!("project-{}", &Uuid::new_v4().to_string()[..6])
     } else {
         trimmed
+    }
+}
+
+async fn invoke_knight_model(
+    provider_id: &str,
+    model_id: &str,
+    reasoning_effort: Option<&str>,
+    system_prompt: &str,
+    messages: &[ChatMessageInput],
+    api_providers: &[ApiProviderConfig],
+    clis: &[DiscoveredCli],
+    settings: &KnightSettings,
+) -> Result<(String, u64, u64, u64), String> {
+    if let Some(api_cfg) = api_providers.iter().find(|p| p.id == provider_id) {
+        let res = complete_chat(
+            api_cfg,
+            model_id,
+            Some(system_prompt),
+            messages,
+            reasoning_effort,
+        )
+        .await?;
+        Ok((res.text, res.input_tokens, res.cached_tokens, res.output_tokens))
+    } else if clis.iter().any(|c| c.id == provider_id && c.available) {
+        let transcript = messages
+            .iter()
+            .map(|m| format!("[{}]: {}", m.role, m.content))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let full_prompt = format!("{system_prompt}\n\nConversation:\n{transcript}");
+        let knight_dir = PathBuf::from(&settings.projects_root).join("_knight");
+        let _ = fs::create_dir_all(&knight_dir);
+        let (_tx, rx) = oneshot::channel();
+        let out = run_cli_streaming(
+            provider_id,
+            &full_prompt,
+            Some(model_id),
+            reasoning_effort,
+            &knight_dir,
+            false,
+            rx,
+            |_| {},
+        )
+        .await?;
+        Ok((out.text, out.input_tokens, out.cached_tokens, out.output_tokens))
+    } else {
+        Err(format!(
+            "Selected Knight provider '{provider_id}' is not configured or not available on this machine. Add an API key or select an installed CLI in Providers."
+        ))
     }
 }
 
@@ -155,14 +208,25 @@ pub async fn run_knight_chat(
     let system_prompt = format!(
         r#"You are Knight — the user's central AI Orchestrator & Command Center.
 Rules:
-1. You NEVER build code yourself inside your own directory. You evaluate what the user wants, break work down cleanly, and delegate execution to specialized Sub-Agents working inside subfolders of `{}`.
+1. You coordinate work cleanly and reply like a helpful, natural assistant in flowing prose in the user's language (German or English). Avoid robotic headers, rigid status labels, or giant raw file dumps.
 2. PROJECT CONTINUITY RULE (CRITICAL):
-   - Existing project folders in workspace: [{}].
+   - Existing project folders in workspace `{}`: [{}].
    - Currently active/focused project: `{}`.
-   - Whenever the user asks to improve, change, fix, upgrade (e.g. "make it 3D", "fix bug", "add sound"), or continue working on the current or an existing project, you MUST reuse that exact existing `projectSlug`! NEVER invent a new folder name when iterating on an existing project. Only create a brand-new `projectSlug` if the user clearly starts a completely separate project.
-3. Keep replies crisp, helpful, and in the user's language (German or English).
-4. Available local CLIs: [{}]. Available configured APIs: [{}]. Default agent provider: `{}` (`{}`).
-5. Whenever the user asks to build, create, modify, or investigate a project, or asks to open the usage counter or browser, include ONE fenced JSON block tagged ```knight-plan``` at the end of your reply with this exact schema:
+   - Whenever the user asks to improve, change, fix, upgrade, or continue working on the current or an existing project, you MUST reuse that exact existing `projectSlug`! Only invent a new `projectSlug` when the user clearly starts a brand-new project.
+3. MINI-TASKS VS. SUB-AGENT DELEGATION (IMPORTANT):
+   - Handle **small direct shell/workspace tasks** YOURSELF using a ```knight-exec``` block instead of spawning a heavy Sub-Agent! Examples of mini-tasks you run directly: `git status`, `git add/commit/push`, `gh repo create` / `gh repo view`, running `npm test` or `node --check`, inspecting a folder/file, or checking CLI/tool availability.
+   - Schema for direct mini-task execution (NO sub-agent spawned; Knight will receive the command output and reply naturally to the user):
+```knight-exec
+{{
+  "projectSlug": "optional-existing-slug-or-empty",
+  "commands": ["git status -s", "gh repo view --json url"]
+}}
+```
+   - Only emit ONE ```knight-exec``` block OR ONE ```knight-plan``` block (never both in the same reply). Do not tell the user technical JSON details — just say briefly what you're checking/running if needed, or go straight to the block.
+4. DELEGATION TO SUB-AGENTS (```knight-plan```):
+   - Delegate **substantial engineering work** (building apps/games, multi-file refactors, UI/3D work, deep codebase audits) to specialized Sub-Agents working inside subfolders of `{}`.
+   - Available local CLIs: [{}]. Available configured APIs: [{}]. Default agent provider: `{}` (`{}`).
+   - When delegating or opening tools, include ONE fenced JSON block tagged ```knight-plan``` at the end of your reply:
 ```knight-plan
 {{
   "tasks": [
@@ -180,7 +244,7 @@ Rules:
   ]
 }}
 ```
-Use optional `"stage": 1`, `"stage": 2`, etc. when tasks should run sequentially as a pipeline (e.g., Builder in stage 1, then QA/Audit in stage 2). Only include `tasks` when delegation is requested/useful, and only include `actions` (`open_usage_counter`, `open_browser` with `url`) when appropriate. If the user is just chatting or asking a question, reply directly without a `knight-plan` block."#,
+   - Use `"stage": 1`, `"stage": 2`, etc. when tasks should run sequentially as a pipeline. Only include `actions` (`open_usage_counter`, `open_browser` with `url`) when actually requested/appropriate. If the user is just chatting or asking a question, reply directly without any fenced command block."#,
         settings.projects_root,
         if existing_projects.is_empty() {
             "none yet".to_string()
@@ -188,6 +252,7 @@ Use optional `"stage": 1`, `"stage": 2`, etc. when tasks should run sequentially
             existing_projects.join(", ")
         },
         clean_active_project.as_deref().unwrap_or("none"),
+        settings.projects_root,
         if cli_summary.is_empty() {
             "none detected".to_string()
         } else {
@@ -210,47 +275,73 @@ Use optional `"stage": 1`, `"stage": 2`, etc. when tasks should run sequentially
         content: user_message.clone(),
     });
 
-    let (raw_text, input_tokens, output_tokens) =
-        if let Some(api_cfg) = api_providers.iter().find(|p| p.id == provider_id) {
-            let res = complete_chat(
-                api_cfg,
-                &model_id,
-                Some(&system_prompt),
-                &messages,
-                reasoning_effort.as_deref(),
-            )
-            .await?;
-            (res.text, res.input_tokens, res.output_tokens)
-        } else if clis.iter().any(|c| c.id == provider_id && c.available) {
-            let transcript = messages
-                .iter()
-                .map(|m| format!("[{}]: {}", m.role, m.content))
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let full_prompt = format!("{system_prompt}\n\nConversation:\n{transcript}");
-            let knight_dir = PathBuf::from(&settings.projects_root).join("_knight");
-            let _ = fs::create_dir_all(&knight_dir);
-            let (_tx, rx) = oneshot::channel();
-            let out = run_cli_streaming(
+    let (mut raw_text, mut input_tokens, mut cached_tokens, mut output_tokens) = invoke_knight_model(
+        &provider_id,
+        &model_id,
+        reasoning_effort.as_deref(),
+        &system_prompt,
+        &messages,
+        &api_providers,
+        &clis,
+        &settings,
+    )
+    .await?;
+
+    let (text_after_exec_strip, exec_opt) = parse_knight_exec(&raw_text);
+    if let Some(exec_block) = exec_opt {
+        if !exec_block.commands.is_empty() {
+            let target_slug = exec_block
+                .project_slug
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(clean_active_project.as_deref());
+            let exec_dir = resolve_safe_exec_dir(&settings.projects_root, target_slug);
+            let cmd_output = run_direct_shell_commands(&exec_dir, &exec_block.commands).await;
+
+            let mut followup_messages = messages;
+            followup_messages.push(ChatMessageInput {
+                role: "assistant".to_string(),
+                content: if text_after_exec_strip.is_empty() {
+                    "Ich führe das kurz aus.".to_string()
+                } else {
+                    text_after_exec_strip
+                },
+            });
+            followup_messages.push(ChatMessageInput {
+                role: "user".to_string(),
+                content: format!(
+                    "[SYSTEM COMMAND OUTPUT in `{}`]\n{}\n\nNow reply naturally to the user in flowing prose (same language as the user, no JSON blocks, no giant file lists, no robotic formatting) summarizing the concrete result or reporting any error clearly.",
+                    exec_dir.display(),
+                    cmd_output
+                ),
+            });
+
+            if let Ok((followup_text, in2, cache2, out2)) = invoke_knight_model(
                 &provider_id,
-                &full_prompt,
-                Some(&model_id),
+                &model_id,
                 reasoning_effort.as_deref(),
-                &knight_dir,
-                false,
-                rx,
-                |_| {},
+                "You are Knight, a concise, natural AI assistant. Summarize the executed command result clearly for the user in flowing prose without code-block commands.",
+                &followup_messages,
+                &api_providers,
+                &clis,
+                &settings,
             )
-            .await?;
-            (out.text, out.input_tokens, out.output_tokens)
-        } else {
-            return Err(format!(
-                "Selected Knight provider '{provider_id}' is not configured or not available on this machine. Add an API key or select an installed CLI in Providers."
-            ));
-        };
+            .await
+            {
+                let (stripped_followup, _) = parse_knight_exec(&followup_text);
+                raw_text = stripped_followup;
+                input_tokens += in2;
+                cached_tokens += cache2;
+                output_tokens += out2;
+            } else {
+                raw_text = format!("Ausgeführt in `{}`:\n\n```text\n{}\n```", exec_dir.display(), cmd_output);
+            }
+        }
+    }
 
     let duration_ms = start.elapsed().as_millis() as u64;
-    let estimated_cost_usd = estimate_cost_usd(&model_id, input_tokens, output_tokens);
+    let estimated_cost_usd = estimate_cost_usd(&model_id, input_tokens, cached_tokens, output_tokens);
     let tokens_per_second = if duration_ms > 0 && output_tokens > 0 {
         ((output_tokens as f64 / (duration_ms as f64 / 1000.0)) * 10.0).round() / 10.0
     } else {
@@ -270,6 +361,7 @@ Use optional `"stage": 1`, `"stage": 2`, etc. when tasks should run sequentially
             category: "knight".to_string(),
             project_slug: clean_active_project,
             input_tokens,
+            cached_tokens,
             output_tokens,
             duration_ms,
             tokens_per_second,
@@ -287,10 +379,118 @@ Use optional `"stage": 1`, `"stage": 2`, etc. when tasks should run sequentially
         proposed_tasks,
         actions,
         input_tokens,
+        cached_tokens,
         output_tokens,
         duration_ms,
         estimated_cost_usd,
     })
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct KnightExecBlock {
+    #[serde(default)]
+    pub project_slug: Option<String>,
+    #[serde(default)]
+    pub commands: Vec<String>,
+}
+
+pub fn parse_knight_exec(raw: &str) -> (String, Option<KnightExecBlock>) {
+    let start_marker = "```knight-exec";
+    if let Some(start_idx) = raw.find(start_marker) {
+        let after_marker = &raw[start_idx + start_marker.len()..];
+        if let Some(end_offset) = after_marker.find("```") {
+            let json_block = after_marker[..end_offset].trim();
+            if let Ok(exec_block) = serde_json::from_str::<KnightExecBlock>(json_block) {
+                let before = raw[..start_idx].trim();
+                let after = after_marker[end_offset + 3..].trim();
+                let combined = match (before.is_empty(), after.is_empty()) {
+                    (false, false) => format!("{before}\n\n{after}"),
+                    (false, true) => before.to_string(),
+                    (true, false) => after.to_string(),
+                    (true, true) => String::new(),
+                };
+                return (combined, Some(exec_block));
+            }
+        }
+    }
+    (raw.to_string(), None)
+}
+
+fn resolve_safe_exec_dir(projects_root: &str, slug_opt: Option<&str>) -> PathBuf {
+    let root = PathBuf::from(projects_root);
+    let _ = fs::create_dir_all(&root);
+    if let Some(slug) = slug_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(rel) = is_safe_relative_path(slug) {
+            if rel.components().count() == 1 {
+                let candidate = root.join(rel);
+                if candidate.is_dir() {
+                    return candidate;
+                }
+            }
+        }
+    }
+    root
+}
+
+async fn run_direct_shell_commands(work_dir: &Path, commands: &[String]) -> String {
+    let aug_path = build_augmented_path();
+    let mut sections = Vec::new();
+
+    for raw_cmd in commands.iter().take(4) {
+        let cmd_str = raw_cmd.trim();
+        if cmd_str.is_empty() {
+            continue;
+        }
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("/bin/zsh");
+            c.args(["-lc", cmd_str]);
+            c
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = tokio::process::Command::new("cmd");
+            c.args(["/C", cmd_str]);
+            c
+        };
+
+        cmd.current_dir(work_dir).env("PATH", &aug_path);
+
+        let result = tokio::time::timeout(Duration::from_secs(60), cmd.output()).await;
+        match result {
+            Ok(Ok(out)) => {
+                let code = out.status.code().unwrap_or(-1);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let mut block = format!("$ {cmd_str}\n[exit {code}]");
+                if !stdout.trim().is_empty() {
+                    block.push('\n');
+                    block.push_str(stdout.trim());
+                }
+                if !stderr.trim().is_empty() {
+                    block.push_str("\n[stderr] ");
+                    block.push_str(stderr.trim());
+                }
+                sections.push(block);
+            }
+            Ok(Err(e)) => {
+                sections.push(format!("$ {cmd_str}\n[spawn error: {e}]"));
+            }
+            Err(_) => {
+                sections.push(format!("$ {cmd_str}\n[timeout after 60s]"));
+            }
+        }
+    }
+
+    let joined = sections.join("\n\n");
+    if joined.chars().count() > 3500 {
+        let mut s: String = joined.chars().take(3500).collect();
+        s.push_str("\n...[truncated]");
+        s
+    } else {
+        joined
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -367,8 +567,10 @@ pub async fn dispatch_subagent_task(
         finished_at: None,
         duration_ms: 0,
         input_tokens: 0,
+        cached_tokens: 0,
         output_tokens: 0,
         estimated_cost_usd: 0.0,
+        suggest_browser: false,
     };
 
     {
@@ -388,6 +590,7 @@ pub async fn dispatch_subagent_task(
             category: "agent".to_string(),
             project_slug: Some(slug.clone()),
             input_tokens: 0,
+            cached_tokens: 0,
             output_tokens: 0,
             duration_ms: 0,
             tokens_per_second: 0.0,
@@ -418,7 +621,7 @@ pub async fn dispatch_subagent_task(
         let state_for_logs = state.clone();
         let id_for_logs = agent_id.clone();
 
-        let result: Result<(String, u64, u64, Vec<String>), String> = if let Some(api_cfg) = api_cfg_opt {
+        let result: Result<(String, u64, u64, u64, Vec<String>), String> = if let Some(api_cfg) = api_cfg_opt {
             let sys = format!(
                 r#"You are a focused Sub-Agent ({}) working on project '{}' inside `{}`.
 IMPORTANT RUNTIME RULE:
@@ -452,6 +655,7 @@ IMPORTANT RUNTIME RULE:
                     agent_id: agent_id.clone(),
                     activity: Some(format!("Calling {} ({})...", req.provider, req.model)),
                     input_tokens: 0,
+                    cached_tokens: 0,
                     output_tokens: 0,
                 },
             );
@@ -467,7 +671,7 @@ IMPORTANT RUNTIME RULE:
                 res = complete_chat(&api_cfg, &req.model, Some(&sys), &msgs, req.reasoning_effort.as_deref()) => {
                     res.map(|r| {
                         let written = materialize_api_files(&project_dir, &r.text);
-                        (r.text, r.input_tokens, r.output_tokens, written)
+                        (r.text, r.input_tokens, r.cached_tokens, r.output_tokens, written)
                     })
                 }
             }
@@ -498,6 +702,9 @@ IMPORTANT RUNTIME RULE:
                             if ev.input_tokens_total > 0 {
                                 a.input_tokens = ev.input_tokens_total;
                             }
+                            if ev.cached_tokens_total > 0 {
+                                a.cached_tokens = ev.cached_tokens_total;
+                            }
                             if ev.output_tokens_total > 0 {
                                 a.output_tokens = ev.output_tokens_total;
                             }
@@ -514,19 +721,26 @@ IMPORTANT RUNTIME RULE:
                         );
                     }
 
-                    if activity_changed || ev.input_tokens_total > 0 || ev.output_tokens_total > 0 {
+                    if activity_changed
+                        || ev.input_tokens_total > 0
+                        || ev.cached_tokens_total > 0
+                        || ev.output_tokens_total > 0
+                    {
                         let _ = log_task_app.emit(
                             "knight://agent-activity",
                             AgentActivityEvent {
                                 agent_id: log_task_id.clone(),
                                 activity: ev.activity.clone(),
                                 input_tokens: ev.input_tokens_total,
+                                cached_tokens: ev.cached_tokens_total,
                                 output_tokens: ev.output_tokens_total,
                             },
                         );
                     }
 
-                    if (ev.input_tokens_total > 0 || ev.output_tokens_total > 0)
+                    if (ev.input_tokens_total > 0
+                        || ev.cached_tokens_total > 0
+                        || ev.output_tokens_total > 0)
                         && last_usage_emit.elapsed() >= Duration::from_millis(900)
                     {
                         last_usage_emit = Instant::now();
@@ -541,12 +755,14 @@ IMPORTANT RUNTIME RULE:
                         let cost = estimate_cost_usd(
                             &log_model,
                             ev.input_tokens_total,
+                            ev.cached_tokens_total,
                             ev.output_tokens_total,
                         );
                         {
                             let mut usage = log_task_state.usage_entries.lock().await;
                             if let Some(entry) = usage.iter_mut().find(|u| u.id == log_task_id) {
                                 entry.input_tokens = ev.input_tokens_total;
+                                entry.cached_tokens = ev.cached_tokens_total;
                                 entry.output_tokens = ev.output_tokens_total;
                                 entry.duration_ms = elapsed_ms;
                                 entry.tokens_per_second = tps;
@@ -575,7 +791,15 @@ IMPORTANT RUNTIME RULE:
             .await;
 
             let _ = log_forwarder.await;
-            cli_res.map(|out| (out.text, out.input_tokens, out.output_tokens, Vec::new()))
+            cli_res.map(|out| {
+                (
+                    out.text,
+                    out.input_tokens,
+                    out.cached_tokens,
+                    out.output_tokens,
+                    Vec::new(),
+                )
+            })
         };
 
         {
@@ -586,8 +810,8 @@ IMPORTANT RUNTIME RULE:
         let duration_ms = timer.elapsed().as_millis() as u64;
         let finished_at = Utc::now();
 
-        let (final_status, summary_text, in_tokens, out_tokens, written_files, raw_output_for_logs) = match result {
-            Ok((text, in_t, out_t, written)) => {
+        let (final_status, summary_text, in_tokens, cache_tokens, out_tokens, written_files, raw_output_for_logs) = match result {
+            Ok((text, in_t, cache_t, out_t, written)) => {
                 let snippet = text.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
                 let summary = if !written.is_empty() {
                     format!("Created files: {}", written.join(", "))
@@ -596,7 +820,7 @@ IMPORTANT RUNTIME RULE:
                 } else {
                     snippet
                 };
-                (AgentStatus::Completed, summary, in_t, out_t, written, Some(text))
+                (AgentStatus::Completed, summary, in_t, cache_t, out_t, written, Some(text))
             }
             Err(err) => {
                 let status = if err.contains("Cancelled") {
@@ -604,14 +828,14 @@ IMPORTANT RUNTIME RULE:
                 } else {
                     AgentStatus::Failed
                 };
-                (status, err, 0, 0, Vec::new(), None)
+                (status, err, 0, 0, 0, Vec::new(), None)
             }
         };
 
         let after_mtimes = snapshot_file_mtimes(&project_dir);
         let modified_files = diff_modified_files(&before_mtimes, &after_mtimes);
         let created_files = collect_project_files(&project_dir);
-        let cost = estimate_cost_usd(&req.model, in_tokens, out_tokens);
+        let cost = estimate_cost_usd(&req.model, in_tokens, cache_tokens, out_tokens);
         let tokens_per_second = if duration_ms > 0 && out_tokens > 0 {
             ((out_tokens as f64 / (duration_ms as f64 / 1000.0)) * 10.0).round() / 10.0
         } else {
@@ -619,13 +843,14 @@ IMPORTANT RUNTIME RULE:
         };
         let preview_url = detect_preview_url(&project_dir, &slug, preview_port, &summary_text);
 
-        let knight_note = generate_knight_review(
+        let (knight_note, suggest_browser) = generate_knight_review(
             &state,
             &req.role,
+            &req.prompt,
             &req.provider,
             &req.model,
             &final_status,
-            &created_files,
+            &modified_files,
             preview_url.as_deref(),
             &summary_text,
         )
@@ -638,6 +863,7 @@ IMPORTANT RUNTIME RULE:
                 a.finished_at = Some(finished_at);
                 a.duration_ms = duration_ms;
                 a.input_tokens = in_tokens;
+                a.cached_tokens = cache_tokens;
                 a.output_tokens = out_tokens;
                 a.estimated_cost_usd = cost;
                 a.summary = Some(summary_text.clone());
@@ -646,6 +872,7 @@ IMPORTANT RUNTIME RULE:
                 a.modified_files = modified_files.clone();
                 a.current_activity = None;
                 a.knight_note = Some(knight_note.clone());
+                a.suggest_browser = suggest_browser;
                 for f in &written_files {
                     a.logs.push(format!("[knight] Materialized file: {f}"));
                 }
@@ -659,9 +886,10 @@ IMPORTANT RUNTIME RULE:
                 match final_status {
                     AgentStatus::Completed => {
                         a.logs.push(format!(
-                            "[knight] Completed in {:.1}s ({} in / {} out · {:.1} tok/s)",
+                            "[knight] Completed in {:.1}s ({} in / {} cached / {} out · {:.1} tok/s)",
                             duration_ms as f64 / 1000.0,
                             in_tokens,
+                            cache_tokens,
                             out_tokens,
                             tokens_per_second
                         ));
@@ -682,6 +910,7 @@ IMPORTANT RUNTIME RULE:
             let mut usage = state.usage_entries.lock().await;
             if let Some(existing) = usage.iter_mut().find(|u| u.id == agent_id) {
                 existing.input_tokens = in_tokens;
+                existing.cached_tokens = cache_tokens;
                 existing.output_tokens = out_tokens;
                 existing.duration_ms = duration_ms;
                 existing.tokens_per_second = tokens_per_second;
@@ -696,6 +925,7 @@ IMPORTANT RUNTIME RULE:
                     category: "agent".to_string(),
                     project_slug: Some(slug.clone()),
                     input_tokens: in_tokens,
+                    cached_tokens: cache_tokens,
                     output_tokens: out_tokens,
                     duration_ms,
                     tokens_per_second,
@@ -948,75 +1178,109 @@ fn send_native_notification(title: &str, body: &str) {
     }
 }
 
+pub fn parse_review_response(raw: &str, preview_available: bool) -> (String, bool) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_lowercase();
+    let marker = "[show_browser]";
+    if let Some(idx) = lower.find(marker) {
+        let before = trimmed[..idx].trim();
+        let after = trimmed[idx + marker.len()..].trim();
+        let cleaned = match (before.is_empty(), after.is_empty()) {
+            (false, false) => format!("{before} {after}"),
+            (false, true) => before.to_string(),
+            (true, false) => after.to_string(),
+            (true, true) => String::new(),
+        };
+        return (cleaned, preview_available);
+    }
+    (trimmed.to_string(), false)
+}
+
+fn touched_web_files(modified_files: &[String]) -> bool {
+    modified_files.iter().any(|f| {
+        let lower = f.to_lowercase();
+        lower.ends_with(".html")
+            || lower.ends_with(".htm")
+            || lower.ends_with(".css")
+            || lower.ends_with(".js")
+            || lower.ends_with(".jsx")
+            || lower.ends_with(".ts")
+            || lower.ends_with(".tsx")
+            || lower.ends_with(".svelte")
+            || lower.ends_with(".vue")
+    })
+}
+
 async fn generate_knight_review(
     state: &Arc<AppState>,
     role: &str,
-    provider: &str,
-    model: &str,
+    task_prompt: &str,
+    _provider: &str,
+    _model: &str,
     status: &AgentStatus,
-    created_files: &[String],
+    modified_files: &[String],
     preview_url: Option<&str>,
     summary: &str,
-) -> String {
-    let files_str = if created_files.is_empty() {
-        "none".to_string()
-    } else {
-        created_files.join(", ")
-    };
-    let fallback = match status {
+) -> (String, bool) {
+    let preview_available = preview_url.is_some();
+    let fallback_suggest_browser = preview_available && touched_web_files(modified_files);
+
+    let fallback_text = match status {
         AgentStatus::Completed => {
-            if let Some(_url) = preview_url {
+            if fallback_suggest_browser {
                 format!(
-                    "**{role}** ({provider} / `{model}`) ist fertig — Dateien erstellt (`{files_str}`). Willst du das Ergebnis im In-App-Browser öffnen?"
-                )
-            } else if !created_files.is_empty() {
-                format!(
-                    "**{role}** ({provider} / `{model}`) ist fertig — erstellt: `{files_str}`."
+                    "Der {role} ist durch und hat die Änderungen umgesetzt. Möchtest du das Ergebnis direkt im In-App-Browser ansehen?"
                 )
             } else {
                 format!(
-                    "**{role}** ({provider} / `{model}`) ist fertig, hat aber keine Dateien im Projektordner angelegt. Details findest du in den Logs."
+                    "{role} ist fertig und hat die Aufgabe abgeschlossen."
                 )
             }
         }
         AgentStatus::Failed => format!(
-            "**{role}** ({provider} / `{model}`) ist fehlgeschlagen: {summary}"
+            "Beim {role} ist leider ein Fehler aufgetreten: {summary}"
         ),
-        AgentStatus::Cancelled => format!("**{role}** wurde abgebrochen."),
-        _ => format!("**{role}** beendet ({:?}).", status),
+        AgentStatus::Cancelled => format!("Ich habe den {role} gestoppt."),
+        _ => format!("{role} wurde beendet."),
     };
 
     let settings = state.settings.lock().await.clone();
     let api_providers = state.api_providers.lock().await.clone();
+    let clis = state.discovered_clis.lock().await.clone();
 
-    let Some(api_cfg) = api_providers
-        .iter()
-        .find(|p| p.id == settings.knight_provider && !p.api_key.trim().is_empty())
-        .cloned()
-    else {
-        return fallback;
+    let modified_str = if modified_files.is_empty() {
+        "none".to_string()
+    } else {
+        modified_files.iter().take(12).cloned().collect::<Vec<_>>().join(", ")
     };
 
     let review_prompt = format!(
-        "Sub-Agent `{role}` ({provider}/{model}) finished.\nStatus: {:?}\nFiles in project folder: {files_str}\nPreview URL available: {}\nAgent output summary:\n{}\n\nWrite a crisp 1-2 sentence update to the user in German. Mention concretely what happened or what files were created. If a Preview URL is available, ask if the user wants to open it in the In-App-Browser. If no files were created despite completion, tell the user clearly and suggest checking the logs or retrying.",
+        "Sub-Agent `{role}` finished.\nOriginal task: {}\nStatus: {:?}\nFiles actually created/modified in this run: {}\nWeb preview URL exists: {}\nAgent final output:\n{}\n\nWrite a short, natural reply in German (1–3 sentences of conversational prose) summarizing what actually happened or what changed. NEVER use robotic prefixes like 'Agent X ist fertig' and NEVER dump a raw list of files.\nIf — and ONLY if — a visual web app/UI/HTML preview was built or updated so opening the In-App Browser makes genuine sense right now, append `[SHOW_BROWSER]` at the very end of your message. For GitHub pushes, git commands, tests, backend logic, or audits, do NOT append `[SHOW_BROWSER]`.",
+        task_prompt.chars().take(400).collect::<String>(),
         status,
-        preview_url.is_some(),
-        summary.chars().take(600).collect::<String>()
+        modified_str,
+        preview_available,
+        summary.chars().take(800).collect::<String>()
     );
 
-    match complete_chat(
-        &api_cfg,
+    match invoke_knight_model(
+        &settings.knight_provider,
         &settings.knight_model,
-        Some("You are Knight, a concise German-speaking AI Orchestrator reporting a sub-agent result."),
+        Some("low"),
+        "You are Knight, a natural, helpful German-speaking AI assistant summarizing a completed task in smooth prose.",
         &[ChatMessageInput {
             role: "user".to_string(),
             content: review_prompt,
         }],
-        Some("low"),
+        &api_providers,
+        &clis,
+        &settings,
     )
     .await
     {
-        Ok(res) if !res.text.trim().is_empty() => res.text.trim().to_string(),
-        _ => fallback,
+        Ok((text, _, _, _)) if !text.trim().is_empty() => {
+            parse_review_response(&text, preview_available)
+        }
+        _ => (fallback_text, fallback_suggest_browser),
     }
 }

@@ -15,6 +15,7 @@ pub struct ChatMessageInput {
 pub struct ApiCompletionResult {
     pub text: String,
     pub input_tokens: u64,
+    pub cached_tokens: u64,
     pub output_tokens: u64,
 }
 
@@ -113,9 +114,14 @@ async fn call_openai_compat(
     let prompt_chars: usize = messages.iter().map(|m| m.content.len()).sum::<usize>()
         + system_prompt.map(str::len).unwrap_or(0);
     let fallback_in = (prompt_chars as u64).div_ceil(4);
-    let input_tokens = payload["usage"]["prompt_tokens"]
+    let cached_tokens = payload["usage"]["prompt_tokens_details"]["cached_tokens"]
+        .as_u64()
+        .or_else(|| payload["usage"]["cached_tokens"].as_u64())
+        .unwrap_or(0);
+    let raw_prompt_tokens = payload["usage"]["prompt_tokens"]
         .as_u64()
         .unwrap_or(fallback_in);
+    let input_tokens = raw_prompt_tokens.saturating_sub(cached_tokens);
     let output_tokens = payload["usage"]["completion_tokens"]
         .as_u64()
         .unwrap_or_else(|| estimate_tokens_from_text(&text));
@@ -123,6 +129,7 @@ async fn call_openai_compat(
     Ok(ApiCompletionResult {
         text,
         input_tokens,
+        cached_tokens,
         output_tokens,
     })
 }
@@ -185,6 +192,9 @@ async fn call_anthropic(
         .unwrap_or_default();
 
     let input_tokens = payload["usage"]["input_tokens"].as_u64().unwrap_or(0);
+    let cached_tokens = payload["usage"]["cache_read_input_tokens"]
+        .as_u64()
+        .unwrap_or(0);
     let output_tokens = payload["usage"]["output_tokens"]
         .as_u64()
         .unwrap_or_else(|| estimate_tokens_from_text(&text));
@@ -192,6 +202,7 @@ async fn call_anthropic(
     Ok(ApiCompletionResult {
         text,
         input_tokens,
+        cached_tokens,
         output_tokens,
     })
 }
@@ -252,9 +263,13 @@ async fn call_google(
         .unwrap_or("")
         .to_string();
 
-    let input_tokens = payload["usageMetadata"]["promptTokenCount"]
+    let cached_tokens = payload["usageMetadata"]["cachedContentTokenCount"]
         .as_u64()
         .unwrap_or(0);
+    let raw_prompt = payload["usageMetadata"]["promptTokenCount"]
+        .as_u64()
+        .unwrap_or(0);
+    let input_tokens = raw_prompt.saturating_sub(cached_tokens);
     let output_tokens = payload["usageMetadata"]["candidatesTokenCount"]
         .as_u64()
         .unwrap_or_else(|| estimate_tokens_from_text(&text));
@@ -262,6 +277,7 @@ async fn call_google(
     Ok(ApiCompletionResult {
         text,
         input_tokens,
+        cached_tokens,
         output_tokens,
     })
 }

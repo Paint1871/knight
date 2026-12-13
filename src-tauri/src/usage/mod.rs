@@ -4,7 +4,13 @@ use std::path::Path;
 use crate::state::UsageSnapshot;
 
 /// Returns approximate cost in USD for a model based on per-1M-token rates.
-pub fn estimate_cost_usd(model: &str, input_tokens: u64, output_tokens: u64) -> f64 {
+/// Cached tokens are billed at 10% of the model's uncached input rate.
+pub fn estimate_cost_usd(
+    model: &str,
+    input_tokens: u64,
+    cached_tokens: u64,
+    output_tokens: u64,
+) -> f64 {
     let m = model.to_lowercase();
     let (in_per_m, out_per_m) = if m.contains("opus") {
         (15.0, 75.0)
@@ -33,8 +39,9 @@ pub fn estimate_cost_usd(model: &str, input_tokens: u64, output_tokens: u64) -> 
     };
 
     let in_cost = (input_tokens as f64 / 1_000_000.0) * in_per_m;
+    let cached_cost = (cached_tokens as f64 / 1_000_000.0) * (in_per_m * 0.1);
     let out_cost = (output_tokens as f64 / 1_000_000.0) * out_per_m;
-    ((in_cost + out_cost) * 100_000.0).round() / 100_000.0
+    ((in_cost + cached_cost + out_cost) * 100_000.0).round() / 100_000.0
 }
 
 pub fn write_usage_json(projects_root: &Path, snapshot: &UsageSnapshot) -> Result<(), String> {
@@ -192,7 +199,22 @@ pub fn write_live_usage_dashboard(
 
   <script>
     const fmtInt = (n) => Number(n || 0).toLocaleString('en-US');
-    const fmtMs = (ms) => ((Number(ms || 0)) / 1000).toFixed(1) + 's';
+    const fmtCompact = (n) => {
+      const v = Number(n || 0);
+      if (v >= 1_000_000) return (v / 1_000_000).toFixed(1) + 'M';
+      if (v >= 1_000) return (v / 1_000).toFixed(1) + 'k';
+      return String(v);
+    };
+    const fmtMs = (ms) => {
+      const totalSec = Math.max(0, Number(ms || 0) / 1000);
+      if (totalSec < 60) return totalSec.toFixed(1) + 's';
+      const whole = Math.floor(totalSec);
+      const h = Math.floor(whole / 3600);
+      const m = Math.floor((whole % 3600) / 60);
+      const s = whole % 60;
+      if (h > 0) return `${h}h ${String(m).padStart(2, '0')}m ${String(s).padStart(2, '0')}s`;
+      return `${m}m ${String(s).padStart(2, '0')}s`;
+    };
     const fmtUsd = (v) => '$' + Number(v || 0).toFixed(4);
     const fmtTps = (v) => Number(v || 0) > 0 ? Number(v).toFixed(1) + ' tok/s' : '—';
     let lastData = null;
@@ -211,6 +233,7 @@ pub fn write_live_usage_dashboard(
       });
 
       const totIn = filtered.reduce((s, e) => s + (e.inputTokens || 0), 0);
+      const totCached = filtered.reduce((s, e) => s + (e.cachedTokens || 0), 0);
       const totOut = filtered.reduce((s, e) => s + (e.outputTokens || 0), 0);
       const totMs = filtered.reduce((s, e) => s + (e.durationMs || 0), 0);
       const totCost = filtered.reduce((s, e) => s + (e.estimatedCostUsd || 0), 0);
@@ -223,7 +246,8 @@ pub fn write_live_usage_dashboard(
       document.getElementById('total-cost').textContent = fmtUsd(totCost);
       document.getElementById('total-duration').textContent = fmtMs(totMs);
       document.getElementById('avg-tps').textContent = fmtTps(avgTps);
-      document.getElementById('token-split').textContent = fmtInt(totIn) + ' / ' + fmtInt(totOut);
+      document.getElementById('token-split').textContent =
+        fmtInt(totIn) + ' / ' + fmtInt(totOut) + (totCached > 0 ? ' · ' + fmtCompact(totCached) + ' cached' : '');
 
       const tbody = document.getElementById('rows');
       const entries = filtered.slice().reverse();
@@ -236,7 +260,7 @@ pub fn write_live_usage_dashboard(
           <td>${escapeHtml(e.label)}</td>
           <td class="mono">${escapeHtml(e.provider)}</td>
           <td class="mono">${escapeHtml(e.model)}</td>
-          <td class="mono">${fmtInt(e.inputTokens)} / ${fmtInt(e.outputTokens)}</td>
+          <td class="mono">${fmtInt(e.inputTokens)} / ${fmtInt(e.outputTokens)}${(e.cachedTokens || 0) > 0 ? ` <span style="color:#71717a;font-size:11px;">(+${fmtCompact(e.cachedTokens)} cached)</span>` : ''}</td>
           <td class="mono">${fmtTps(e.tokensPerSecond)}</td>
           <td class="mono">${fmtMs(e.durationMs)}</td>
           <td class="mono">${fmtUsd(e.estimatedCostUsd)}</td>

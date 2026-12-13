@@ -8,6 +8,7 @@ import {
   Layers,
   Trash2,
 } from 'lucide-react';
+import { formatCompactNumber, formatDurationMs } from '../lib/format';
 import { useKnightStore } from '../store/knightStore';
 
 type CategoryFilter = 'all' | 'agent' | 'knight';
@@ -43,6 +44,7 @@ export function UsageDashboard() {
 
   const stats = useMemo(() => {
     const totalIn = filteredEntries.reduce((s, e) => s + e.inputTokens, 0);
+    const totalCached = filteredEntries.reduce((s, e) => s + (e.cachedTokens || 0), 0);
     const totalOut = filteredEntries.reduce((s, e) => s + e.outputTokens, 0);
     const totalMs = filteredEntries.reduce((s, e) => s + e.durationMs, 0);
     const totalCost = filteredEntries.reduce((s, e) => s + e.estimatedCostUsd, 0);
@@ -57,9 +59,10 @@ export function UsageDashboard() {
     return {
       totalTokens: totalIn + totalOut,
       totalIn,
+      totalCached,
       totalOut,
       totalCost,
-      totalDurationSec: (totalMs / 1000).toFixed(1),
+      totalDurationLabel: formatDurationMs(totalMs, true),
       avgTps,
     };
   }, [filteredEntries]);
@@ -156,6 +159,7 @@ export function UsageDashboard() {
             </div>
             <div className="text-[11px] text-zinc-500 font-mono mt-1">
               {stats.totalIn.toLocaleString('en-US')} in / {stats.totalOut.toLocaleString('en-US')} out
+              {stats.totalCached > 0 && ` · ${formatCompactNumber(stats.totalCached)} cached`}
             </div>
           </div>
 
@@ -178,7 +182,7 @@ export function UsageDashboard() {
               <Clock className="w-3.5 h-3.5" />
             </div>
             <div className="text-2xl font-semibold font-mono text-white mt-2">
-              {stats.totalDurationSec}s
+              {stats.totalDurationLabel}
             </div>
             <div className="text-[11px] text-zinc-500 mt-1">
               {filteredEntries.length} Einträge
@@ -258,12 +262,17 @@ export function UsageDashboard() {
                       <td className="py-2.5 px-4 font-mono text-zinc-300">{entry.model}</td>
                       <td className="py-2.5 px-4 font-mono text-zinc-300">
                         {entry.inputTokens.toLocaleString()} / {entry.outputTokens.toLocaleString()}
+                        {(entry.cachedTokens || 0) > 0 && (
+                          <span className="ml-1.5 text-[10.5px] text-zinc-500">
+                            (+{formatCompactNumber(entry.cachedTokens!)} cached)
+                          </span>
+                        )}
                       </td>
                       <td className="py-2.5 px-4 font-mono text-zinc-300">
                         {entry.tokensPerSecond > 0 ? `${entry.tokensPerSecond.toFixed(1)} tok/s` : '—'}
                       </td>
                       <td className="py-2.5 px-4 font-mono text-zinc-400">
-                        {(entry.durationMs / 1000).toFixed(1)}s
+                        {formatDurationMs(entry.durationMs, true)}
                       </td>
                       <td className="py-2.5 px-4 font-mono text-zinc-200">
                         ${entry.estimatedCostUsd.toFixed(4)}

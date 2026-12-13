@@ -63,8 +63,10 @@ export interface AgentRun {
   finishedAt: string | null;
   durationMs: number;
   inputTokens: number;
+  cachedTokens?: number;
   outputTokens: number;
   estimatedCostUsd: number;
+  suggestBrowser?: boolean;
 }
 
 export interface UsageEntry {
@@ -75,6 +77,7 @@ export interface UsageEntry {
   category: string;
   projectSlug?: string | null;
   inputTokens: number;
+  cachedTokens?: number;
   outputTokens: number;
   durationMs: number;
   tokensPerSecond: number;
@@ -86,6 +89,7 @@ export interface UsageEntry {
 export interface UsageSnapshot {
   updatedAt: string;
   totalInputTokens: number;
+  totalCachedTokens?: number;
   totalOutputTokens: number;
   totalTokens: number;
   totalDurationMs: number;
@@ -160,6 +164,7 @@ export interface KnightChatResponse {
   proposedTasks: ProposedSubtask[];
   actions: KnightAction[];
   inputTokens: number;
+  cachedTokens?: number;
   outputTokens: number;
   durationMs: number;
   estimatedCostUsd: number;

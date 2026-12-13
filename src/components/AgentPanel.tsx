@@ -1,5 +1,6 @@
 import { Bot, Globe, Play, Square, Terminal } from 'lucide-react';
 import { useState } from 'react';
+import { formatCompactNumber, formatDurationMs } from '../lib/format';
 import { useKnightStore } from '../store/knightStore';
 
 export function AgentPanel() {
@@ -127,7 +128,7 @@ export function AgentPanel() {
                         </span>
                       </div>
                       <span className="text-[11px] font-mono text-zinc-400">
-                        {(elapsedMs / 1000).toFixed(1)}s
+                        {formatDurationMs(elapsedMs, true)}
                       </span>
                     </div>
                     <div className="mt-1.5 flex items-center justify-between text-[11.5px] text-zinc-500 font-mono">
@@ -160,9 +161,13 @@ export function AgentPanel() {
                   </div>
                   <div className="text-[11.5px] text-zinc-500 font-mono mt-1 truncate">
                     {activeAgent.projectDir}
-                    {(activeAgent.inputTokens > 0 || activeAgent.outputTokens > 0) && (
+                    {(activeAgent.inputTokens > 0 ||
+                      activeAgent.outputTokens > 0 ||
+                      (activeAgent.cachedTokens ?? 0) > 0) && (
                       <span className="ml-2 text-zinc-400">
                         · {(activeAgent.inputTokens + activeAgent.outputTokens).toLocaleString()} tok
+                        {(activeAgent.cachedTokens ?? 0) > 0 &&
+                          ` · ${formatCompactNumber(activeAgent.cachedTokens!)} cached`}
                       </span>
                     )}
                   </div>

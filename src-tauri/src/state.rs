@@ -212,8 +212,12 @@ pub struct AgentRun {
     pub finished_at: Option<DateTime<Utc>>,
     pub duration_ms: u64,
     pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
     pub output_tokens: u64,
     pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub suggest_browser: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +232,8 @@ pub struct UsageEntry {
     #[serde(default)]
     pub project_slug: Option<String>,
     pub input_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
     pub output_tokens: u64,
     pub duration_ms: u64,
     #[serde(default)]
@@ -242,6 +248,8 @@ pub struct UsageEntry {
 pub struct UsageSnapshot {
     pub updated_at: DateTime<Utc>,
     pub total_input_tokens: u64,
+    #[serde(default)]
+    pub total_cached_tokens: u64,
     pub total_output_tokens: u64,
     pub total_tokens: u64,
     pub total_duration_ms: u64,
@@ -415,6 +423,7 @@ impl AppState {
             .count();
 
         let total_input_tokens: u64 = entries.iter().map(|e| e.input_tokens).sum();
+        let total_cached_tokens: u64 = entries.iter().map(|e| e.cached_tokens).sum();
         let total_output_tokens: u64 = entries.iter().map(|e| e.output_tokens).sum();
         let total_duration_ms: u64 = entries.iter().map(|e| e.duration_ms).sum();
         let total_estimated_cost_usd: f64 = entries.iter().map(|e| e.estimated_cost_usd).sum();
@@ -432,6 +441,7 @@ impl AppState {
         UsageSnapshot {
             updated_at: Utc::now(),
             total_input_tokens,
+            total_cached_tokens,
             total_output_tokens,
             total_tokens: total_input_tokens + total_output_tokens,
             total_duration_ms,

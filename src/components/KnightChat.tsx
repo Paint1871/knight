@@ -19,6 +19,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { formatCompactNumber, formatDurationMs } from '../lib/format';
 import { openExternalBrowser, transcribeAudio } from '../lib/tauri';
 import { useKnightStore } from '../store/knightStore';
 import type { ProposedSubtask } from '../types/knight';
@@ -326,7 +327,7 @@ export function KnightChat() {
                       {msg.meta && (
                         <div className="mt-1.5 text-[11px] font-mono text-zinc-500">
                           {msg.meta.tokens} tokens ·{' '}
-                          {((msg.meta.durationMs || 0) / 1000).toFixed(1)}s · $
+                          {formatDurationMs(msg.meta.durationMs || 0, true)} · $
                           {(msg.meta.costUsd || 0).toFixed(4)}
                         </div>
                       )}
@@ -499,95 +500,59 @@ export function KnightChat() {
                     );
                   })()}
 
-                  {/* Agent Completion Action Card */}
-                  {msg.completedAgent && (
-                    <div className="ml-9 p-3.5 rounded-xl bg-[#0f0f13]/95 border border-white/[0.1] space-y-2.5">
-                      {msg.completedAgent.modifiedFiles &&
-                        msg.completedAgent.modifiedFiles.length > 0 && (
-                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-zinc-400">
-                            <span className="text-zinc-500">Geändert:</span>
-                            {msg.completedAgent.modifiedFiles.map((f) => (
-                              <span
-                                key={f}
-                                className="px-1.5 py-0.5 rounded bg-white/[0.06] border border-white/[0.1] text-white"
-                              >
-                                {f}
-                              </span>
-                            ))}
+                  {/* Agent Completion Action Bar */}
+                  {msg.completedAgent && (() => {
+                    const ca = msg.completedAgent;
+                    const showBrowser = Boolean(ca.suggestBrowser && ca.previewUrl);
+                    const isFailed = ca.status === 'failed';
+
+                    return (
+                      <div className="ml-9 space-y-2">
+                        {isFailed && ca.summary && (
+                          <div className="p-3 rounded-xl bg-[#0f0f13]/95 border border-white/[0.1] text-[12px] font-mono text-zinc-400 whitespace-pre-wrap break-words">
+                            {ca.summary}
                           </div>
                         )}
-                      {msg.completedAgent.createdFiles &&
-                        msg.completedAgent.createdFiles.length > 0 &&
-                        (!msg.completedAgent.modifiedFiles ||
-                          msg.completedAgent.modifiedFiles.length === 0) && (
-                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-zinc-400">
-                            <span className="text-zinc-500">Dateien:</span>
-                            {msg.completedAgent.createdFiles.map((f) => (
-                              <span
-                                key={f}
-                                className="px-1.5 py-0.5 rounded bg-white/[0.04] border border-white/[0.08] text-zinc-300"
+                        <div className="flex flex-wrap items-center gap-2">
+                          {showBrowser && ca.previewUrl && (
+                            <>
+                              <button
+                                onClick={() => openInBrowserPane(ca.previewUrl!)}
+                                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white text-black text-[12px] font-medium hover:bg-zinc-200 transition"
                               >
-                                {f}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      {msg.completedAgent.status === 'failed' && msg.completedAgent.summary && (
-                        <div className="text-[12px] font-mono text-zinc-400 whitespace-pre-wrap break-words">
-                          {msg.completedAgent.summary}
+                                <Globe className="w-3.5 h-3.5" />
+                                Ja, im In-App-Browser öffnen
+                              </button>
+                              <button
+                                onClick={() => openExternalBrowser(ca.previewUrl!, 'safari')}
+                                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] text-[12px] text-zinc-200 transition"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                Safari
+                              </button>
+                              <button
+                                onClick={() => openExternalBrowser(ca.previewUrl!, 'chrome')}
+                                className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] text-[12px] text-zinc-200 transition"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                Chrome
+                              </button>
+                            </>
+                          )}
+                          <button
+                            onClick={() => {
+                              setSelectedAgentId(ca.id);
+                              setActiveTab('agents');
+                            }}
+                            className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.03] hover:bg-white/[0.08] border border-white/[0.07] text-[11.5px] text-zinc-400 hover:text-zinc-200 transition"
+                          >
+                            <Terminal className="w-3 h-3" />
+                            Logs ansehen
+                          </button>
                         </div>
-                      )}
-                      <div className="flex flex-wrap items-center gap-2">
-                        {msg.completedAgent.previewUrl && (
-                          <>
-                            <button
-                              onClick={() =>
-                                openInBrowserPane(msg.completedAgent!.previewUrl!)
-                              }
-                              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white text-black text-[12px] font-medium hover:bg-zinc-200 transition"
-                            >
-                              <Globe className="w-3.5 h-3.5" />
-                              Ja, im In-App-Browser öffnen
-                            </button>
-                            <button
-                              onClick={() =>
-                                openExternalBrowser(
-                                  msg.completedAgent!.previewUrl!,
-                                  'safari'
-                                )
-                              }
-                              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] text-[12px] text-zinc-200 transition"
-                            >
-                              <ExternalLink className="w-3 h-3" />
-                              Safari
-                            </button>
-                            <button
-                              onClick={() =>
-                                openExternalBrowser(
-                                  msg.completedAgent!.previewUrl!,
-                                  'chrome'
-                                )
-                              }
-                              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.08] text-[12px] text-zinc-200 transition"
-                            >
-                              <ExternalLink className="w-3 h-3" />
-                              Chrome
-                            </button>
-                          </>
-                        )}
-                        <button
-                          onClick={() => {
-                            setSelectedAgentId(msg.completedAgent!.id);
-                            setActiveTab('agents');
-                          }}
-                          className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-[12px] text-zinc-300 transition"
-                        >
-                          <Terminal className="w-3 h-3" />
-                          Logs ansehen
-                        </button>
                       </div>
-                    </div>
-                  )}
+                    );
+                  })()}
                 </div>
               )}
             </div>
@@ -608,11 +573,9 @@ export function KnightChat() {
           {runningAgents.length > 0 && (
             <div className="mb-2.5 space-y-1.5">
               {runningAgents.map((a) => {
-                const elapsedSec = Math.max(
-                  0,
-                  (nowTick - new Date(a.startedAt).getTime()) / 1000
-                ).toFixed(0);
+                const elapsedMs = Math.max(0, nowTick - new Date(a.startedAt).getTime());
                 const tok = a.inputTokens + a.outputTokens;
+                const cachedTok = a.cachedTokens ?? 0;
                 return (
                   <button
                     key={a.id}
@@ -634,7 +597,10 @@ export function KnightChat() {
                     </span>
                     <span className="flex items-center gap-2 text-[11px] font-mono text-white/45 shrink-0">
                       {tok > 0 && <span>{tok.toLocaleString()} tok</span>}
-                      <span>{elapsedSec}s</span>
+                      {cachedTok > 0 && (
+                        <span className="text-white/30">· {formatCompactNumber(cachedTok)} cached</span>
+                      )}
+                      <span>{formatDurationMs(elapsedMs, false)}</span>
                     </span>
                   </button>
                 );

@@ -154,9 +154,10 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
           agentId: string;
           activity: string | null;
           inputTokens: number;
+          cachedTokens?: number;
           outputTokens: number;
         }>('knight://agent-activity', (event) => {
-          const { agentId, activity, inputTokens, outputTokens } = event.payload;
+          const { agentId, activity, inputTokens, cachedTokens, outputTokens } = event.payload;
           set((state) => ({
             agents: state.agents.map((a) =>
               a.id === agentId
@@ -164,6 +165,8 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
                     ...a,
                     currentActivity: activity ?? a.currentActivity,
                     inputTokens: inputTokens > 0 ? inputTokens : a.inputTokens,
+                    cachedTokens:
+                      (cachedTokens ?? 0) > 0 ? cachedTokens : a.cachedTokens,
                     outputTokens: outputTokens > 0 ? outputTokens : a.outputTokens,
                   }
                 : a
@@ -196,11 +199,12 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
           const projects = await api.listProjects().catch(() => get().projects);
           const fallbackLabel =
             agent.status === 'completed'
-              ? `Agent **${agent.role}** (${agent.provider} / \`${agent.model}\`) ist fertig.`
-              : `Agent **${agent.role}** endete mit Status \`${agent.status}\`.`;
-          const fallbackPreview = agent.previewUrl
-            ? `${fallbackLabel} Willst du das Ergebnis jetzt im In-App-Browser ansehen?`
-            : fallbackLabel;
+              ? `${agent.role} ist fertig.`
+              : `${agent.role} endete mit Status \`${agent.status}\`.`;
+          const fallbackPreview =
+            agent.suggestBrowser && agent.previewUrl
+              ? `${fallbackLabel} Willst du das Ergebnis direkt im In-App-Browser ansehen?`
+              : fallbackLabel;
 
           const content =
             agent.knightNote && agent.knightNote.trim().length > 0

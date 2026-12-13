@@ -438,6 +438,7 @@ pub struct CliStreamEvent {
     pub log_line: Option<String>,
     pub activity: Option<String>,
     pub input_tokens_total: u64,
+    pub cached_tokens_total: u64,
     pub output_tokens_total: u64,
 }
 
@@ -445,12 +446,14 @@ pub struct CliStreamEvent {
 pub struct CliRunOutput {
     pub text: String,
     pub input_tokens: u64,
+    pub cached_tokens: u64,
     pub output_tokens: u64,
 }
 
 #[derive(Debug, Default)]
 pub struct CliStreamAccumulator {
     pub input_tokens: u64,
+    pub cached_tokens: u64,
     pub output_tokens: u64,
     pub authoritative_result: Option<String>,
     pub text_chunks: Vec<String>,
@@ -494,6 +497,7 @@ pub fn parse_cli_json_line(
                         log_line: None,
                         activity: Some("Thinking...".to_string()),
                         input_tokens_total: acc.input_tokens,
+                        cached_tokens_total: acc.cached_tokens,
                         output_tokens_total: acc.output_tokens,
                     });
                 }
@@ -507,15 +511,17 @@ pub fn parse_cli_json_line(
                         log_line: Some(format!("[step] {act}")),
                         activity: Some(act),
                         input_tokens_total: acc.input_tokens,
+                        cached_tokens_total: acc.cached_tokens,
                         output_tokens_total: acc.output_tokens,
                     });
                 }
                 "message_end" => {
                     if val["message"]["role"].as_str() == Some("assistant") {
-                        let in_tok = val["message"]["usage"]["input"].as_u64().unwrap_or(0)
-                            + val["message"]["usage"]["cacheRead"].as_u64().unwrap_or(0);
+                        let in_tok = val["message"]["usage"]["input"].as_u64().unwrap_or(0);
+                        let cache_tok = val["message"]["usage"]["cacheRead"].as_u64().unwrap_or(0);
                         let out_tok = val["message"]["usage"]["output"].as_u64().unwrap_or(0);
                         acc.input_tokens += in_tok;
+                        acc.cached_tokens += cache_tok;
                         acc.output_tokens += out_tok;
 
                         let mut activity: Option<String> = None;
@@ -558,6 +564,7 @@ pub fn parse_cli_json_line(
                             },
                             activity,
                             input_tokens_total: acc.input_tokens,
+                            cached_tokens_total: acc.cached_tokens,
                             output_tokens_total: acc.output_tokens,
                         });
                     }
@@ -576,11 +583,17 @@ pub fn parse_cli_json_line(
             let mut activity: Option<String> = None;
             let mut log_lines: Vec<String> = Vec::new();
             if let Some(u) = val["message"]["usage"].as_object() {
-                let in_t = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
-                    + u.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let in_t = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cache_t = u
+                    .get("cache_read_input_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 let out_t = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 if in_t > 0 {
                     acc.input_tokens = acc.input_tokens.max(in_t);
+                }
+                if cache_t > 0 {
+                    acc.cached_tokens = acc.cached_tokens.max(cache_t);
                 }
                 if out_t > 0 {
                     acc.output_tokens += out_t;
@@ -615,6 +628,7 @@ pub fn parse_cli_json_line(
                 },
                 activity,
                 input_tokens_total: acc.input_tokens,
+                cached_tokens_total: acc.cached_tokens,
                 output_tokens_total: acc.output_tokens,
             });
         }
@@ -626,11 +640,17 @@ pub fn parse_cli_json_line(
                 }
             }
             if let Some(u) = val["usage"].as_object() {
-                let in_t = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0)
-                    + u.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let in_t = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                let cache_t = u
+                    .get("cache_read_input_tokens")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 let out_t = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                 if in_t > 0 {
                     acc.input_tokens = in_t;
+                }
+                if cache_t > 0 {
+                    acc.cached_tokens = cache_t;
                 }
                 if out_t > 0 {
                     acc.output_tokens = out_t;
@@ -640,6 +660,7 @@ pub fn parse_cli_json_line(
                 log_line: None,
                 activity: Some("Finalizing...".to_string()),
                 input_tokens_total: acc.input_tokens,
+                cached_tokens_total: acc.cached_tokens,
                 output_tokens_total: acc.output_tokens,
             });
         }
@@ -654,6 +675,7 @@ pub fn parse_cli_json_line(
                         log_line: Some(t.chars().take(160).collect()),
                         activity: Some("Writing response...".to_string()),
                         input_tokens_total: acc.input_tokens,
+                        cached_tokens_total: acc.cached_tokens,
                         output_tokens_total: acc.output_tokens,
                     });
                 }
@@ -664,6 +686,7 @@ pub fn parse_cli_json_line(
                     log_line: Some(format!("[codex] {act}")),
                     activity: Some(act),
                     input_tokens_total: acc.input_tokens,
+                    cached_tokens_total: acc.cached_tokens,
                     output_tokens_total: acc.output_tokens,
                 });
             }
@@ -671,14 +694,18 @@ pub fn parse_cli_json_line(
         }
 
         if ev_type == "turn.completed" {
-            let in_t = val["usage"]["input_tokens"].as_u64().unwrap_or(0);
+            let raw_in = val["usage"]["input_tokens"].as_u64().unwrap_or(0);
+            let cache_t = val["usage"]["cached_input_tokens"].as_u64().unwrap_or(0);
+            let in_t = raw_in.saturating_sub(cache_t);
             let out_t = val["usage"]["output_tokens"].as_u64().unwrap_or(0);
             acc.input_tokens = acc.input_tokens.max(in_t);
+            acc.cached_tokens = acc.cached_tokens.max(cache_t);
             acc.output_tokens += out_t;
             return Some(CliStreamEvent {
                 log_line: None,
                 activity: None,
                 input_tokens_total: acc.input_tokens,
+                cached_tokens_total: acc.cached_tokens,
                 output_tokens_total: acc.output_tokens,
             });
         }
@@ -692,6 +719,7 @@ pub fn parse_cli_json_line(
         log_line: Some(line.to_string()),
         activity: None,
         input_tokens_total: acc.input_tokens,
+        cached_tokens_total: acc.cached_tokens,
         output_tokens_total: acc.output_tokens,
     })
 }
@@ -812,6 +840,7 @@ where
     Ok(CliRunOutput {
         text: final_text,
         input_tokens: in_tokens,
+        cached_tokens: acc.cached_tokens,
         output_tokens: out_tokens,
     })
 }

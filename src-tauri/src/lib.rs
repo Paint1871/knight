@@ -561,7 +561,10 @@ pub fn run() {
 mod tests {
     use super::*;
     use crate::browser::resolve_safe_path;
-    use crate::orchestrator::{materialize_api_files, parse_knight_plan, sanitize_slug};
+    use crate::orchestrator::{
+        materialize_api_files, parse_knight_exec, parse_knight_plan, parse_review_response,
+        sanitize_slug,
+    };
     use crate::providers::cli::{
         build_augmented_path, build_cli_args, parse_cli_json_line, CliStreamAccumulator,
     };
@@ -649,23 +652,29 @@ mod tests {
         let ev1 = parse_cli_json_line("step", tool_ev, &mut acc).unwrap();
         assert_eq!(ev1.activity.as_deref(), Some("Tool: write · game.js"));
 
-        let msg_ev = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done!"}],"usage":{"input":2734,"output":420,"cacheRead":0}}}"#;
+        let msg_ev = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done!"}],"usage":{"input":2734,"output":420,"cacheRead":9000}}}"#;
         let ev2 = parse_cli_json_line("step", msg_ev, &mut acc).unwrap();
         assert_eq!(ev2.input_tokens_total, 2734);
+        assert_eq!(ev2.cached_tokens_total, 9000);
         assert_eq!(ev2.output_tokens_total, 420);
         assert_eq!(acc.text_chunks, vec!["Done!"]);
     }
 
     #[test]
     fn test_cost_estimation_and_live_dashboard_write() {
-        let cost = estimate_cost_usd("step-5", 1_000_000, 1_000_000);
-        assert!((cost - 3.2).abs() < 0.001);
+        // step-5: 1M uncached input ($0.80) + 1M cached ($0.08) + 1M output ($2.40) = $3.28
+        let cost = estimate_cost_usd("step-5", 1_000_000, 1_000_000, 1_000_000);
+        assert!((cost - 3.28).abs() < 0.001);
+
+        let cached_only = estimate_cost_usd("step-5", 0, 1_000_000, 0);
+        assert!((cached_only - 0.08).abs() < 0.001);
 
         let temp_root = std::env::temp_dir().join(format!("knight_test_{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp_root).unwrap();
         let snap = UsageSnapshot {
             updated_at: chrono::Utc::now(),
             total_input_tokens: 100,
+            total_cached_tokens: 500,
             total_output_tokens: 200,
             total_tokens: 300,
             total_duration_ms: 1200,
@@ -707,6 +716,25 @@ mod tests {
         assert_eq!(reply, "Ich teile das auf.");
         assert_eq!(tasks.len(), 1);
         assert_eq!(actions.len(), 1);
+
+        let exec_raw = "Ich pushe das direkt auf GitHub.\n```knight-exec\n{\"projectSlug\":\"metro-rush-3d\",\"commands\":[\"git status -s\",\"git push\"]}\n```";
+        let (exec_reply, exec_opt) = parse_knight_exec(exec_raw);
+        assert_eq!(exec_reply, "Ich pushe das direkt auf GitHub.");
+        let exec_block = exec_opt.unwrap();
+        assert_eq!(exec_block.project_slug.as_deref(), Some("metro-rush-3d"));
+        assert_eq!(exec_block.commands, vec!["git status -s", "git push"]);
+
+        let (rev1, show1) = parse_review_response("Die neuen Effekte sind drin. [SHOW_BROWSER]", true);
+        assert_eq!(rev1, "Die neuen Effekte sind drin.");
+        assert!(show1);
+
+        let (rev2, show2) = parse_review_response("Der Push auf GitHub hat geklappt.", true);
+        assert_eq!(rev2, "Der Push auf GitHub hat geklappt.");
+        assert!(!show2);
+
+        let (rev3, show3) = parse_review_response("Fertig! [SHOW_BROWSER]", false);
+        assert_eq!(rev3, "Fertig!");
+        assert!(!show3);
     }
 
     #[test]
