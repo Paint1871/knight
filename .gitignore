@@ -1,0 +1,20 @@
+# Dependencies & package artifacts
+node_modules/
+.pnpm-store/
+
+# Frontend & Tauri build outputs
+dist/
+src-tauri/target/
+src-tauri/gen/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Logs & local env
+*.log
+.env
+.env.*
+*.local

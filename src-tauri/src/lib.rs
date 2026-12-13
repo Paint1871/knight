@@ -1,0 +1,734 @@
+mod browser;
+mod orchestrator;
+mod providers;
+mod state;
+mod stt;
+mod usage;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::browser::{open_in_external_browser, open_native_webview_window, start_preview_server};
+use crate::orchestrator::{
+    collect_project_files, dispatch_subagent_task, run_knight_chat, DispatchSubagentRequest,
+    KnightChatResponse,
+};
+use crate::providers::api::{test_provider_connection, ChatMessageInput};
+use crate::providers::cli::discover_clis;
+use crate::state::{
+    AgentRun, ApiProviderConfig, AppState, ChatSession, DiscoveredCli, KnightSettings, ProjectInfo,
+    UsageSnapshot,
+};
+use crate::stt::{transcribe_with_groq, SttStatus, TranscriptionResult};
+use crate::usage::{write_live_usage_dashboard, write_usage_json};
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BootstrapState {
+    pub settings: KnightSettings,
+    pub api_providers: Vec<ApiProviderConfig>,
+    pub discovered_clis: Vec<DiscoveredCli>,
+    pub agents: Vec<AgentRun>,
+    pub usage: UsageSnapshot,
+    pub projects: Vec<ProjectInfo>,
+    pub sessions: Vec<ChatSession>,
+    pub preview_port: u16,
+    pub stt_status: SttStatus,
+}
+
+fn scan_projects_dir(root: &str, preview_port: u16) -> Vec<ProjectInfo> {
+    let root_path = Path::new(root);
+    let Ok(entries) = fs::read_dir(root_path) else {
+        return Vec::new();
+    };
+    let mut projects = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('_') || name.starts_with('.') {
+            continue;
+        }
+        let has_index = path.join("index.html").exists();
+        let preview_url = if has_index && preview_port > 0 {
+            Some(format!("http://127.0.0.1:{preview_port}/{name}/index.html"))
+        } else {
+            None
+        };
+        let modified_at = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(chrono::DateTime::<chrono::Utc>::from);
+
+        let files = collect_project_files(&path);
+
+        projects.push(ProjectInfo {
+            slug: name.to_string(),
+            path: path.to_string_lossy().to_string(),
+            has_index_html: has_index,
+            preview_url,
+            files,
+            modified_at,
+        });
+    }
+    projects.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
+    projects
+}
+
+#[tauri::command]
+async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<BootstrapState, String> {
+    let clis = discover_clis();
+    {
+        let mut guard = state.discovered_clis.lock().await;
+        *guard = clis.clone();
+    }
+    let mut settings = state.settings.lock().await.clone();
+    let api_providers = state.api_providers.lock().await.clone();
+    let agents = state.agents.lock().await.clone();
+    let preview_port = *state.preview_port.lock().await;
+    let usage = state.build_usage_snapshot().await;
+    let projects = scan_projects_dir(&settings.projects_root, preview_port);
+    let groq_key_present = api_providers
+        .iter()
+        .any(|p| p.id == "groq" && !p.api_key.trim().is_empty());
+    let stt_status = state.stt.lock().await.status(groq_key_present);
+
+    // Auto-select an available CLI if the configured Knight provider has no API key yet
+    let selected_api_needs_key = api_providers
+        .iter()
+        .find(|p| p.id == settings.knight_provider)
+        .map(|p| p.api_key.trim().is_empty())
+        .unwrap_or(false);
+    if selected_api_needs_key {
+        let preferred = ["claude", "agy", "codex"];
+        let fallback_cli = preferred
+            .iter()
+            .find_map(|id| clis.iter().find(|c| c.id == *id && c.available))
+            .or_else(|| clis.iter().find(|c| c.available));
+        if let Some(cli) = fallback_cli {
+            settings.knight_provider = cli.id.clone();
+            if let Some(first_model) = cli.models.first() {
+                settings.knight_model = first_model.id.clone();
+            }
+            let mut guard = state.settings.lock().await;
+            *guard = settings.clone();
+        }
+    }
+
+    let sessions = state.sessions.lock().await.clone();
+
+    Ok(BootstrapState {
+        settings,
+        api_providers,
+        discovered_clis: clis,
+        agents,
+        usage,
+        projects,
+        sessions,
+        preview_port,
+        stt_status,
+    })
+}
+
+#[tauri::command]
+async fn update_settings(
+    state: State<'_, Arc<AppState>>,
+    settings: KnightSettings,
+) -> Result<KnightSettings, String> {
+    let root = PathBuf::from(&settings.projects_root);
+    fs::create_dir_all(root.join("_knight"))
+        .map_err(|e| format!("Invalid projects root '{}': {e}", settings.projects_root))?;
+
+    {
+        let mut stt = state.stt.lock().await;
+        stt.set_provider(settings.stt_provider.clone());
+    }
+    {
+        let mut guard = state.settings.lock().await;
+        *guard = settings.clone();
+    }
+    state.persist_config().await?;
+    Ok(settings)
+}
+
+#[tauri::command]
+async fn list_projects(state: State<'_, Arc<AppState>>) -> Result<Vec<ProjectInfo>, String> {
+    let root = state.settings.lock().await.projects_root.clone();
+    let port = *state.preview_port.lock().await;
+    Ok(scan_projects_dir(&root, port))
+}
+
+#[tauri::command]
+async fn scan_clis(state: State<'_, Arc<AppState>>) -> Result<Vec<DiscoveredCli>, String> {
+    let clis = discover_clis();
+    let mut guard = state.discovered_clis.lock().await;
+    *guard = clis.clone();
+    Ok(clis)
+}
+
+#[tauri::command]
+async fn save_api_provider(
+    state: State<'_, Arc<AppState>>,
+    provider: ApiProviderConfig,
+) -> Result<Vec<ApiProviderConfig>, String> {
+    let is_groq_with_key = provider.id == "groq" && !provider.api_key.trim().is_empty();
+    let updated = {
+        let mut guard = state.api_providers.lock().await;
+        if let Some(existing) = guard.iter_mut().find(|p| p.id == provider.id) {
+            *existing = provider;
+        } else {
+            guard.push(provider);
+        }
+        guard.clone()
+    };
+    if is_groq_with_key {
+        let mut settings = state.settings.lock().await;
+        if settings.stt_provider == "stub" || settings.stt_provider.trim().is_empty() {
+            settings.stt_provider = "groq".to_string();
+            let mut stt = state.stt.lock().await;
+            stt.set_provider("groq".to_string());
+        }
+    }
+    state.persist_config().await?;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn test_api_provider(provider: ApiProviderConfig) -> Result<String, String> {
+    test_provider_connection(&provider).await
+}
+
+#[tauri::command]
+async fn knight_chat(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    message: String,
+    history: Vec<ChatMessageInput>,
+    provider: Option<String>,
+    model: Option<String>,
+    reasoning_effort: Option<String>,
+    active_project_slug: Option<String>,
+) -> Result<KnightChatResponse, String> {
+    run_knight_chat(
+        &app,
+        state.inner(),
+        message,
+        history,
+        provider,
+        model,
+        reasoning_effort,
+        active_project_slug,
+    )
+    .await
+}
+
+#[tauri::command]
+async fn dispatch_subagent(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    request: DispatchSubagentRequest,
+) -> Result<AgentRun, String> {
+    dispatch_subagent_task(app, state.inner().clone(), request).await
+}
+
+#[tauri::command]
+async fn cancel_subagent(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    agent_id: String,
+) -> Result<(), String> {
+    let sender = {
+        let mut handles = state.cancel_handles.lock().await;
+        handles.remove(&agent_id)
+    };
+    if let Some(tx) = sender {
+        let _ = tx.send(());
+        let mut agents = state.agents.lock().await;
+        if let Some(a) = agents.iter_mut().find(|x| x.id == agent_id) {
+            a.logs.push("[knight] Cancellation requested...".to_string());
+            let _ = app.emit("knight://agent-status", a.clone());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_agents(state: State<'_, Arc<AppState>>) -> Result<Vec<AgentRun>, String> {
+    Ok(state.agents.lock().await.clone())
+}
+
+#[tauri::command]
+async fn get_usage_snapshot(state: State<'_, Arc<AppState>>) -> Result<UsageSnapshot, String> {
+    Ok(state.build_usage_snapshot().await)
+}
+
+#[tauri::command]
+async fn delete_usage_entry(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    entry_id: String,
+) -> Result<UsageSnapshot, String> {
+    {
+        let mut usage = state.usage_entries.lock().await;
+        usage.retain(|e| e.id != entry_id);
+    }
+    let root = state.settings.lock().await.projects_root.clone();
+    let snapshot = state.build_usage_snapshot().await;
+    write_usage_json(Path::new(&root), &snapshot)?;
+    let _ = app.emit("knight://usage-updated", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn clear_usage(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    category: Option<String>,
+    project_slug: Option<String>,
+) -> Result<UsageSnapshot, String> {
+    {
+        let mut usage = state.usage_entries.lock().await;
+        let cat_filter = category.as_deref().filter(|s| !s.is_empty() && *s != "all");
+        let proj_filter = project_slug.as_deref().filter(|s| !s.is_empty() && *s != "all");
+        if cat_filter.is_none() && proj_filter.is_none() {
+            usage.clear();
+        } else {
+            usage.retain(|e| {
+                let matches_cat = cat_filter.map(|c| e.category == c).unwrap_or(true);
+                let matches_proj = proj_filter
+                    .map(|p| e.project_slug.as_deref() == Some(p))
+                    .unwrap_or(true);
+                !(matches_cat && matches_proj)
+            });
+        }
+    }
+    let root = state.settings.lock().await.projects_root.clone();
+    let snapshot = state.build_usage_snapshot().await;
+    write_usage_json(Path::new(&root), &snapshot)?;
+    let _ = app.emit("knight://usage-updated", &snapshot);
+    Ok(snapshot)
+}
+
+#[tauri::command]
+async fn read_project_file(
+    state: State<'_, Arc<AppState>>,
+    project_slug: String,
+    rel_path: String,
+) -> Result<String, String> {
+    let root = state.settings.lock().await.projects_root.clone();
+    let project_dir = PathBuf::from(&root).join(&project_slug);
+    let canonical_project = fs::canonicalize(&project_dir)
+        .map_err(|_| format!("Project '{project_slug}' not found"))?;
+    let target = canonical_project.join(&rel_path);
+    let canonical_file = fs::canonicalize(&target)
+        .map_err(|_| format!("File '{rel_path}' not found"))?;
+    if !canonical_file.starts_with(&canonical_project) || !canonical_file.is_file() {
+        return Err("Access denied: invalid project file path".to_string());
+    }
+    let bytes = fs::read(&canonical_file).map_err(|e| format!("Failed reading file: {e}"))?;
+    let limit = 200 * 1024;
+    if bytes.len() > limit {
+        let mut text = String::from_utf8_lossy(&bytes[..limit]).to_string();
+        text.push_str("\n\n... [truncated at 200 KB]");
+        Ok(text)
+    } else {
+        Ok(String::from_utf8_lossy(&bytes).to_string())
+    }
+}
+
+#[tauri::command]
+async fn open_project_folder(
+    state: State<'_, Arc<AppState>>,
+    project_slug: String,
+) -> Result<(), String> {
+    let root = state.settings.lock().await.projects_root.clone();
+    let project_dir = PathBuf::from(&root).join(&project_slug);
+    let canonical_root = fs::canonicalize(&root).map_err(|e| format!("Invalid root: {e}"))?;
+    let canonical_proj = fs::canonicalize(&project_dir)
+        .map_err(|_| format!("Project '{project_slug}' not found"))?;
+    if !canonical_proj.starts_with(&canonical_root) {
+        return Err("Access denied".to_string());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&canonical_proj)
+            .spawn()
+            .map_err(|e| format!("Failed opening Finder: {e}"))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&canonical_proj)
+            .spawn()
+            .map_err(|e| format!("Failed opening Explorer: {e}"))?;
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&canonical_proj)
+            .spawn()
+            .map_err(|e| format!("Failed opening folder: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn launch_usage_dashboard(state: State<'_, Arc<AppState>>) -> Result<String, String> {
+    let root = state.settings.lock().await.projects_root.clone();
+    let port = *state.preview_port.lock().await;
+    let snapshot = state.build_usage_snapshot().await;
+    write_live_usage_dashboard(Path::new(&root), &snapshot)?;
+    if port > 0 {
+        Ok(format!("http://127.0.0.1:{port}/_knight/usage.html"))
+    } else {
+        Err("Local preview server port is not active".to_string())
+    }
+}
+
+#[tauri::command]
+async fn open_external_browser(url: String, target: String) -> Result<(), String> {
+    open_in_external_browser(&url, &target)
+}
+
+#[tauri::command]
+async fn open_native_webview(
+    app: AppHandle,
+    url: String,
+    title: Option<String>,
+) -> Result<(), String> {
+    open_native_webview_window(&app, &url, title.as_deref().unwrap_or("Knight Browser"))
+}
+
+async fn has_groq_key(state: &Arc<AppState>) -> bool {
+    let guard = state.api_providers.lock().await;
+    guard
+        .iter()
+        .any(|p| p.id == "groq" && !p.api_key.trim().is_empty())
+}
+
+#[tauri::command]
+async fn get_stt_status(state: State<'_, Arc<AppState>>) -> Result<SttStatus, String> {
+    let groq_ok = has_groq_key(state.inner()).await;
+    Ok(state.stt.lock().await.status(groq_ok))
+}
+
+#[tauri::command]
+async fn set_stt_provider(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+) -> Result<SttStatus, String> {
+    {
+        let mut stt = state.stt.lock().await;
+        stt.set_provider(provider_id.clone());
+    }
+    {
+        let mut settings = state.settings.lock().await;
+        settings.stt_provider = provider_id;
+    }
+    state.persist_config().await?;
+    let groq_ok = has_groq_key(state.inner()).await;
+    Ok(state.stt.lock().await.status(groq_ok))
+}
+
+#[tauri::command]
+async fn list_sessions(state: State<'_, Arc<AppState>>) -> Result<Vec<ChatSession>, String> {
+    Ok(state.sessions.lock().await.clone())
+}
+
+#[tauri::command]
+async fn save_session(
+    state: State<'_, Arc<AppState>>,
+    session: ChatSession,
+) -> Result<Vec<ChatSession>, String> {
+    let updated = {
+        let mut sessions = state.sessions.lock().await;
+        if let Some(existing) = sessions.iter_mut().find(|s| s.id == session.id) {
+            *existing = session;
+        } else {
+            sessions.insert(0, session);
+        }
+        sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        if sessions.len() > 50 {
+            sessions.truncate(50);
+        }
+        sessions.clone()
+    };
+    state.persist_sessions().await?;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn delete_session(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+) -> Result<Vec<ChatSession>, String> {
+    let updated = {
+        let mut sessions = state.sessions.lock().await;
+        sessions.retain(|s| s.id != session_id);
+        sessions.clone()
+    };
+    state.persist_sessions().await?;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn transcribe_audio(
+    state: State<'_, Arc<AppState>>,
+    audio_bytes: Vec<u8>,
+    sample_rate: Option<u32>,
+    mime_type: Option<String>,
+) -> Result<TranscriptionResult, String> {
+    let active_provider = state.stt.lock().await.active_provider.clone();
+    if active_provider == "groq" {
+        let groq_key = {
+            let guard = state.api_providers.lock().await;
+            guard
+                .iter()
+                .find(|p| p.id == "groq")
+                .map(|p| p.api_key.clone())
+                .unwrap_or_default()
+        };
+        if !groq_key.trim().is_empty() {
+            return transcribe_with_groq(&groq_key, audio_bytes, mime_type.as_deref()).await;
+        }
+    }
+    state
+        .stt
+        .lock()
+        .await
+        .transcribe(&audio_bytes, sample_rate.unwrap_or(16000))
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app_state = Arc::new(AppState::new());
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_shell::init())
+        .manage(app_state.clone())
+        .setup(move |app| {
+            let state_ref = app.state::<Arc<AppState>>().inner().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Ok(port) = start_preview_server(state_ref.clone()).await {
+                    let mut p = state_ref.preview_port.lock().await;
+                    *p = port;
+                }
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_bootstrap_state,
+            update_settings,
+            list_projects,
+            scan_clis,
+            save_api_provider,
+            test_api_provider,
+            knight_chat,
+            dispatch_subagent,
+            cancel_subagent,
+            list_agents,
+            get_usage_snapshot,
+            delete_usage_entry,
+            clear_usage,
+            read_project_file,
+            open_project_folder,
+            launch_usage_dashboard,
+            open_external_browser,
+            open_native_webview,
+            get_stt_status,
+            set_stt_provider,
+            transcribe_audio,
+            list_sessions,
+            save_session,
+            delete_session,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Knight");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::browser::resolve_safe_path;
+    use crate::orchestrator::{materialize_api_files, parse_knight_plan, sanitize_slug};
+    use crate::providers::cli::{
+        build_augmented_path, build_cli_args, parse_cli_json_line, CliStreamAccumulator,
+    };
+    use crate::stt::SttManager;
+    use crate::usage::estimate_cost_usd;
+
+    #[test]
+    fn test_augmented_path_is_non_empty() {
+        let p = build_augmented_path();
+        assert!(!p.is_empty());
+    }
+
+    #[test]
+    fn test_cli_arg_builders() {
+        let claude_args = build_cli_args("claude", "build app", Some("sonnet"), None, false);
+        assert_eq!(
+            claude_args,
+            vec![
+                "-p",
+                "build app",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--model",
+                "sonnet"
+            ]
+        );
+        let codex_args = build_cli_args("codex", "fix bug", Some("o3"), Some("high"), true);
+        assert_eq!(
+            codex_args,
+            vec![
+                "exec",
+                "--json",
+                "-m",
+                "o3",
+                "-c",
+                "model_reasoning_effort=\"high\"",
+                "--full-auto",
+                "fix bug"
+            ]
+        );
+        let agy_args = build_cli_args("agy", "make site", Some("auto"), None, true);
+        assert_eq!(
+            agy_args,
+            vec!["-p", "make site", "--output-format", "stream-json", "--mode", "auto"]
+        );
+        let step_args = build_cli_args("step", "build 3d game", Some("step-5"), Some("xhigh"), true);
+        assert_eq!(
+            step_args,
+            vec![
+                "-p",
+                "build 3d game",
+                "--mode",
+                "json",
+                "--model",
+                "step-5",
+                "--thinking",
+                "xhigh",
+                "--approval-mode",
+                "auto",
+                "--non-interactive-approval",
+                "allow"
+            ]
+        );
+        let step_ro_args = build_cli_args("step", "plan task", Some("step-5"), None, false);
+        assert_eq!(
+            step_ro_args,
+            vec![
+                "-p",
+                "plan task",
+                "--mode",
+                "json",
+                "--model",
+                "step-5",
+                "--tools",
+                "read,grep,find,ls"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_step_json_events() {
+        let mut acc = CliStreamAccumulator::default();
+        let tool_ev = r#"{"type":"tool_execution_start","toolName":"write","args":{"path":"game.js"}}"#;
+        let ev1 = parse_cli_json_line("step", tool_ev, &mut acc).unwrap();
+        assert_eq!(ev1.activity.as_deref(), Some("Tool: write · game.js"));
+
+        let msg_ev = r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done!"}],"usage":{"input":2734,"output":420,"cacheRead":0}}}"#;
+        let ev2 = parse_cli_json_line("step", msg_ev, &mut acc).unwrap();
+        assert_eq!(ev2.input_tokens_total, 2734);
+        assert_eq!(ev2.output_tokens_total, 420);
+        assert_eq!(acc.text_chunks, vec!["Done!"]);
+    }
+
+    #[test]
+    fn test_cost_estimation_and_live_dashboard_write() {
+        let cost = estimate_cost_usd("step-5", 1_000_000, 1_000_000);
+        assert!((cost - 3.2).abs() < 0.001);
+
+        let temp_root = std::env::temp_dir().join(format!("knight_test_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_root).unwrap();
+        let snap = UsageSnapshot {
+            updated_at: chrono::Utc::now(),
+            total_input_tokens: 100,
+            total_output_tokens: 200,
+            total_tokens: 300,
+            total_duration_ms: 1200,
+            average_tokens_per_second: 166.7,
+            total_estimated_cost_usd: 0.0012,
+            active_count: 0,
+            entries: vec![],
+        };
+        let html_path = write_live_usage_dashboard(&temp_root, &snap).unwrap();
+        assert!(Path::new(&html_path).exists());
+        assert!(temp_root.join("_knight").join("usage.json").exists());
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_preview_server_blocks_path_traversal() {
+        let temp_root = std::env::temp_dir().join(format!("knight_srv_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(temp_root.join("demo")).unwrap();
+        fs::write(temp_root.join("demo").join("index.html"), "<h1>ok</h1>").unwrap();
+
+        assert!(resolve_safe_path(&temp_root, "/demo/index.html").is_some());
+        assert!(resolve_safe_path(&temp_root, "/demo/").is_some());
+        assert!(resolve_safe_path(&temp_root, "/../etc/passwd").is_none());
+        assert!(resolve_safe_path(&temp_root, "/demo/../../etc/passwd").is_none());
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_stt_stub_and_plan_parsing() {
+        let stt = SttManager::new("whisper-local");
+        let res = stt.transcribe(&[0, 1, 2], 16000).unwrap();
+        assert!(!res.ok);
+        assert_eq!(res.provider, "whisper-local");
+
+        assert_eq!(sanitize_slug("My Cool Website!"), "my-cool-website");
+
+        let raw = "Ich teile das auf.\n```knight-plan\n{\"tasks\":[{\"role\":\"UI\",\"projectSlug\":\"landing-page\",\"prompt\":\"Build it\"}],\"actions\":[{\"kind\":\"open_usage_counter\"}]}\n```";
+        let (reply, tasks, actions) = parse_knight_plan(raw);
+        assert_eq!(reply, "Ich teile das auf.");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(actions.len(), 1);
+    }
+
+    #[test]
+    fn test_materialize_api_files_and_traversal_guard() {
+        let temp_root = std::env::temp_dir().join(format!("knight_mat_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let multi = "Here you go:\n```file:index.html\n<h1>Hi</h1>\n```\n```file:css/app.css\nbody{}\n```\n```file:../escape.txt\nbad\n```";
+        let written = materialize_api_files(&temp_root, multi);
+        assert_eq!(written, vec!["index.html", "css/app.css"]);
+        assert!(temp_root.join("index.html").exists());
+        assert!(temp_root.join("css").join("app.css").exists());
+        assert!(!temp_root.parent().unwrap().join("escape.txt").exists());
+
+        let temp_fallback = std::env::temp_dir().join(format!("knight_mat2_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_fallback).unwrap();
+        let html_only = "```HTML\n<!doctype html><html><body>ok</body></html>\n```";
+        let written2 = materialize_api_files(&temp_fallback, html_only);
+        assert_eq!(written2, vec!["index.html"]);
+        assert!(temp_fallback.join("index.html").exists());
+
+        let _ = fs::remove_dir_all(&temp_root);
+        let _ = fs::remove_dir_all(&temp_fallback);
+    }
+}
