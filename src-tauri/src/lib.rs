@@ -811,6 +811,29 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_agy_stream_json_events() {
+        let mut acc = CliStreamAccumulator::default();
+        assert!(parse_cli_json_line("agy", r#"{"event":"init","conversation_id":"1"}"#, &mut acc).is_none());
+
+        let delta1 = r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hallo! "}}"#;
+        let ev1 = parse_cli_json_line("agy", delta1, &mut acc).unwrap();
+        assert_eq!(ev1.activity.as_deref(), Some("Responding..."));
+
+        let delta2 = r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"Alles gut!","usage":{"input_tokens":13715,"output_tokens":37,"cache_read_tokens":5000}}}"#;
+        let ev2 = parse_cli_json_line("agy", delta2, &mut acc).unwrap();
+        assert_eq!(ev2.input_tokens_total, 8715);
+        assert_eq!(ev2.cached_tokens_total, 5000);
+        assert_eq!(ev2.output_tokens_total, 37);
+
+        let res_ev = r#"{"event":"result","result":{"status":"SUCCESS","response":"Hallo! Alles gut!\n","usage":{"input_tokens":13715,"output_tokens":37,"cache_read_tokens":5000}}}"#;
+        let ev3 = parse_cli_json_line("agy", res_ev, &mut acc).unwrap();
+        assert_eq!(ev3.input_tokens_total, 8715);
+        assert_eq!(ev3.cached_tokens_total, 5000);
+        assert_eq!(ev3.output_tokens_total, 37);
+        assert_eq!(acc.authoritative_result.as_deref(), Some("Hallo! Alles gut!"));
+    }
+
+    #[test]
     fn test_cost_estimation_and_live_dashboard_write() {
         // step-5: 1M uncached input ($0.80) + 1M cached ($0.08) + 1M output ($2.40) = $3.28
         let cost = estimate_cost_usd("step-5", 1_000_000, 1_000_000, 1_000_000);

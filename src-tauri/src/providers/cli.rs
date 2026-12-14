@@ -488,6 +488,104 @@ pub fn parse_cli_json_line(
 
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
         let ev_type = val["type"].as_str().unwrap_or("");
+        let agy_event = val["event"].as_str().unwrap_or("");
+
+        // 0. Antigravity CLI (`agy --output-format stream-json`: emits `event: init | step_update | result`)
+        if !agy_event.is_empty() {
+            match agy_event {
+                "init" => return None,
+                "step_update" => {
+                    let su = &val["step_update"];
+                    let mut activity: Option<String> = None;
+                    let mut changed = false;
+
+                    if let Some(u) = su["usage"].as_object() {
+                        let raw_in = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let cache_t = u
+                            .get("cache_read_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let in_t = raw_in.saturating_sub(cache_t);
+                        let out_t = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if in_t > 0 {
+                            acc.input_tokens = acc.input_tokens.max(in_t);
+                            changed = true;
+                        }
+                        if cache_t > 0 {
+                            acc.cached_tokens = acc.cached_tokens.max(cache_t);
+                            changed = true;
+                        }
+                        if out_t > 0 {
+                            acc.output_tokens = acc.output_tokens.max(out_t);
+                            changed = true;
+                        }
+                    }
+
+                    let step_type = su["step_type"].as_str().unwrap_or("");
+                    if step_type == "agent_response" {
+                        if let Some(delta) = su["text_delta"].as_str() {
+                            if !delta.is_empty() {
+                                if acc.text_chunks.is_empty() {
+                                    acc.text_chunks.push(delta.to_string());
+                                } else {
+                                    acc.text_chunks[0].push_str(delta);
+                                }
+                                activity = Some("Responding...".to_string());
+                                changed = true;
+                            }
+                        }
+                    } else if !step_type.is_empty() && step_type != "user_input" {
+                        activity = Some(format!("Step: {step_type}"));
+                        changed = true;
+                    }
+
+                    if changed {
+                        return Some(CliStreamEvent {
+                            log_line: None,
+                            activity,
+                            input_tokens_total: acc.input_tokens,
+                            cached_tokens_total: acc.cached_tokens,
+                            output_tokens_total: acc.output_tokens,
+                        });
+                    }
+                    return None;
+                }
+                "result" => {
+                    let res = &val["result"];
+                    if let Some(resp) = res["response"].as_str() {
+                        if !resp.trim().is_empty() {
+                            acc.authoritative_result = Some(resp.trim().to_string());
+                        }
+                    }
+                    if let Some(u) = res["usage"].as_object() {
+                        let raw_in = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let cache_t = u
+                            .get("cache_read_tokens")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
+                        let in_t = raw_in.saturating_sub(cache_t);
+                        let out_t = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                        if in_t > 0 {
+                            acc.input_tokens = in_t;
+                        }
+                        if cache_t > 0 {
+                            acc.cached_tokens = cache_t;
+                        }
+                        if out_t > 0 {
+                            acc.output_tokens = out_t;
+                        }
+                    }
+                    return Some(CliStreamEvent {
+                        log_line: None,
+                        activity: Some("Finalizing...".to_string()),
+                        input_tokens_total: acc.input_tokens,
+                        cached_tokens_total: acc.cached_tokens,
+                        output_tokens_total: acc.output_tokens,
+                    });
+                }
+                _ => return None,
+            }
+        }
 
         // 1. StepFun CLI (`step --mode json`)
         if cli_id == "step" || ev_type == "message_end" || ev_type == "tool_execution_start" {
