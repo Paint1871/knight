@@ -4,6 +4,7 @@ import * as api from '../lib/tauri';
 import type {
   AgentRun,
   ApiProviderConfig,
+  ChatAttachment,
   ChatMessage,
   ChatSession,
   DiscoveredCli,
@@ -65,7 +66,7 @@ interface KnightStore {
   openInBrowserPane: (url: string) => void;
   closeBrowserPane: () => void;
   reloadBrowserPane: () => void;
-  sendMessage: (text: string) => Promise<void>;
+  sendMessage: (text: string, attachments?: ChatAttachment[]) => Promise<void>;
   setTaskOverride: (
     key: string,
     val: { provider: string; model: string; reasoningEffort?: string }
@@ -312,6 +313,18 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
       : firstUserMsg
       ? firstUserMsg.content.slice(0, 44)
       : 'Neue Session';
+    const compactMessages = messages.slice(-60).map((m) =>
+      m.attachments && m.attachments.length > 0
+        ? {
+            ...m,
+            attachments: m.attachments.map((att) =>
+              att.previewDataUrl && att.previewDataUrl.length > 250_000
+                ? { ...att, previewDataUrl: null }
+                : att
+            ),
+          }
+        : m
+    );
     const now = new Date().toISOString();
     const session: ChatSession = {
       id: activeSessionId,
@@ -319,7 +332,7 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
       createdAt: existing?.createdAt || now,
       updatedAt: now,
       activeProjectSlug,
-      messages: messages.slice(-60),
+      messages: compactMessages,
     };
     try {
       const updated = await api.saveSession(session);
@@ -357,15 +370,23 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
   reloadBrowserPane: () =>
     set((state) => ({ browserReloadKey: state.browserReloadKey + 1 })),
 
-  sendMessage: async (rawText: string) => {
-    const text = rawText.trim();
-    if (!text) return;
+  sendMessage: async (rawText: string, attachments?: ChatAttachment[]) => {
+    const trimmed = rawText.trim();
+    const cleanAttachments = attachments?.filter(Boolean) || [];
+    if (!trimmed && cleanAttachments.length === 0) return;
+
+    const text =
+      trimmed ||
+      (cleanAttachments.some((a) => a.kind === 'image')
+        ? 'Schau dir das angehängte Bild bitte an.'
+        : 'Schau dir die angehängten Dateien / Ordner bitte an.');
 
     const userMsg: ChatMessage = {
       id: `user-${Date.now()}`,
       role: 'user',
       content: text,
       timestamp: new Date().toISOString(),
+      attachments: cleanAttachments.length > 0 ? cleanAttachments : undefined,
     };
 
     // Fast local slash shortcuts
@@ -418,6 +439,7 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
       const res = await api.knightChat({
         message: text,
         history,
+        attachments: cleanAttachments.length > 0 ? cleanAttachments : undefined,
         activeProjectSlug: activeSlug,
       });
 
@@ -503,6 +525,7 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
       provider,
       model,
       reasoningEffort,
+      workingDir: task.workingDir,
     });
     set((s) => ({
       selectedAgentId: agent.id,

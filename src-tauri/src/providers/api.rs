@@ -6,9 +6,43 @@ use crate::state::{ApiProviderConfig, ProviderKind};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ImagePayload {
+    pub mime_type: String,
+    pub base64_data: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ChatMessageInput {
     pub role: String,
     pub content: String,
+    #[serde(default)]
+    pub images: Vec<ImagePayload>,
+}
+
+/// Zero-dependency RFC 4648 base64 encoder.
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -69,7 +103,20 @@ async fn call_openai_compat(
         msg_list.push(json!({ "role": "system", "content": sys }));
     }
     for m in messages {
-        msg_list.push(json!({ "role": m.role, "content": m.content }));
+        if m.images.is_empty() {
+            msg_list.push(json!({ "role": m.role, "content": m.content }));
+        } else {
+            let mut parts: Vec<Value> = vec![json!({ "type": "text", "text": m.content })];
+            for img in &m.images {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": format!("data:{};base64,{}", img.mime_type, img.base64_data)
+                    }
+                }));
+            }
+            msg_list.push(json!({ "role": m.role, "content": parts }));
+        }
     }
 
     let mut body = json!({
@@ -147,7 +194,28 @@ async fn call_anthropic(
     let msg_list: Vec<Value> = messages
         .iter()
         .filter(|m| m.role == "user" || m.role == "assistant")
-        .map(|m| json!({ "role": m.role, "content": m.content }))
+        .map(|m| {
+            if m.images.is_empty() {
+                json!({ "role": m.role, "content": m.content })
+            } else {
+                let mut blocks: Vec<Value> = m
+                    .images
+                    .iter()
+                    .map(|img| {
+                        json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": img.mime_type,
+                                "data": img.base64_data,
+                            }
+                        })
+                    })
+                    .collect();
+                blocks.push(json!({ "type": "text", "text": m.content }));
+                json!({ "role": m.role, "content": blocks })
+            }
+        })
         .collect();
 
     let mut body = json!({
@@ -224,9 +292,18 @@ async fn call_google(
         .iter()
         .map(|m| {
             let role = if m.role == "assistant" { "model" } else { "user" };
+            let mut parts: Vec<Value> = vec![json!({ "text": m.content })];
+            for img in &m.images {
+                parts.push(json!({
+                    "inlineData": {
+                        "mimeType": img.mime_type,
+                        "data": img.base64_data,
+                    }
+                }));
+            }
             json!({
                 "role": role,
-                "parts": [{ "text": m.content }]
+                "parts": parts
             })
         })
         .collect();
@@ -295,6 +372,7 @@ pub async fn test_provider_connection(provider: &ApiProviderConfig) -> Result<St
         &[ChatMessageInput {
             role: "user".to_string(),
             content: "ping".to_string(),
+            images: Vec::new(),
         }],
         None,
     )

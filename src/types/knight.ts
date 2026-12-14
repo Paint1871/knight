@@ -143,6 +143,17 @@ export interface BootstrapState {
   sttStatus: SttStatus;
 }
 
+export interface ChatAttachment {
+  id: string;
+  kind: 'folder' | 'image' | 'file';
+  name: string;
+  path: string;
+  mimeType?: string | null;
+  previewDataUrl?: string | null;
+  filesPreview: string[];
+  sizeBytes?: number | null;
+}
+
 export interface ProposedSubtask {
   role: string;
   prompt: string;
@@ -151,6 +162,7 @@ export interface ProposedSubtask {
   model?: string;
   reasoningEffort?: string;
   stage?: number;
+  workingDir?: string;
 }
 
 export interface KnightAction {
@@ -175,6 +187,7 @@ export interface ChatMessage {
   role: 'user' | 'assistant' | 'system';
   content: string;
   timestamp: string;
+  attachments?: ChatAttachment[];
   proposedTasks?: ProposedSubtask[];
   completedAgent?: AgentRun;
   meta?: {

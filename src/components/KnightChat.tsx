@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
   Activity,
   ArrowUp,
@@ -6,8 +7,10 @@ import {
   Check,
   ChevronDown,
   ExternalLink,
+  FileText,
   FolderOpen,
   Globe,
+  Image as ImageIcon,
   Loader2,
   Mic,
   PanelRight,
@@ -16,13 +19,19 @@ import {
   Sparkles,
   Square,
   Terminal,
+  Upload,
   X,
   Zap,
 } from 'lucide-react';
 import { formatCompactNumber, formatDurationMs } from '../lib/format';
-import { openExternalBrowser, transcribeAudio } from '../lib/tauri';
+import {
+  inspectDroppedPaths,
+  openExternalBrowser,
+  savePastedImage,
+  transcribeAudio,
+} from '../lib/tauri';
 import { useKnightStore } from '../store/knightStore';
-import type { ProposedSubtask } from '../types/knight';
+import type { ChatAttachment, ProposedSubtask } from '../types/knight';
 import { MarkdownText } from './MarkdownText';
 import { ModelPicker } from './ModelPicker';
 
@@ -56,6 +65,8 @@ export function KnightChat() {
   } = useKnightStore();
 
   const [input, setInput] = useState('');
+  const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
+  const [isDragOver, setIsDragOver] = useState(false);
   const [sttNoticeOpen, setSttNoticeOpen] = useState(false);
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
@@ -173,6 +184,118 @@ export function KnightChat() {
     };
   });
 
+  // Native Tauri v2 Drag & Drop (folders, files, images)
+  useEffect(() => {
+    let cancelled = false;
+    let unlisten: (() => void) | undefined;
+
+    getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (cancelled) return;
+        if (event.payload.type === 'enter' || event.payload.type === 'over') {
+          setIsDragOver(true);
+        } else if (event.payload.type === 'leave') {
+          setIsDragOver(false);
+        } else if (event.payload.type === 'drop') {
+          setIsDragOver(false);
+          const paths = event.payload.paths || [];
+          if (paths.length === 0) return;
+          try {
+            const inspected = await inspectDroppedPaths(paths);
+            if (!cancelled && inspected.length > 0) {
+              setPendingAttachments((prev) => {
+                const seen = new Set(prev.map((p) => p.path));
+                const next = [...prev];
+                for (const item of inspected) {
+                  if (!seen.has(item.path)) {
+                    seen.add(item.path);
+                    next.push(item);
+                  }
+                }
+                return next;
+              });
+            }
+          } catch (err) {
+            console.error('Drop inspect failed:', err);
+          }
+        }
+      })
+      .then((fn) => {
+        if (cancelled) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch((err) => {
+        console.error('Failed binding drag-drop listener:', err);
+      });
+
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleClipboardImageFiles = async (imageFiles: File[]) => {
+    for (const file of imageFiles) {
+      try {
+        const buf = await file.arrayBuffer();
+        const bytes = Array.from(new Uint8Array(buf));
+        const saved = await savePastedImage(
+          bytes,
+          file.type || 'image/png',
+          file.name || undefined
+        );
+        setPendingAttachments((prev) => [...prev, saved]);
+      } catch (err) {
+        console.error('Failed saving pasted image:', err);
+      }
+    }
+  };
+
+  const extractClipboardImages = (cd: DataTransfer | null): File[] => {
+    if (!cd) return [];
+    const fromFiles = Array.from(cd.files || []).filter((f) =>
+      f.type.startsWith('image/')
+    );
+    if (fromFiles.length > 0) return fromFiles;
+    const fromItems: File[] = [];
+    for (const item of Array.from(cd.items || [])) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const f = item.getAsFile();
+        if (f) fromItems.push(f);
+      }
+    }
+    return fromItems;
+  };
+
+  const handlePaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const imgs = extractClipboardImages(e.clipboardData);
+    if (imgs.length > 0) {
+      // Prevent macOS from also pasting "Bildschirmfoto ..." text into the input
+      e.preventDefault();
+      await handleClipboardImageFiles(imgs);
+    }
+  };
+
+  // Allow Cmd+V anywhere on the chat view when pasting a screenshot
+  useEffect(() => {
+    const onWindowPaste = async (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT')) {
+        return;
+      }
+      const imgs = extractClipboardImages(e.clipboardData);
+      if (imgs.length > 0) {
+        e.preventDefault();
+        await handleClipboardImageFiles(imgs);
+      }
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, []);
+
   const handleKnightModelChange = async (
     provider: string,
     model: string,
@@ -189,10 +312,12 @@ export function KnightChat() {
 
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!input.trim() || chatLoading) return;
+    if ((!input.trim() && pendingAttachments.length === 0) || chatLoading) return;
     const val = input;
+    const atts = pendingAttachments;
     setInput('');
-    await sendMessage(val);
+    setPendingAttachments([]);
+    await sendMessage(val, atts);
     setTimeout(() => {
       scrollRef.current?.scrollTo({
         top: scrollRef.current.scrollHeight,
@@ -214,6 +339,23 @@ export function KnightChat() {
 
   return (
     <div className="h-full flex flex-col relative knight-bloom overflow-hidden">
+      {/* Native Drag & Drop Overlay */}
+      {isDragOver && (
+        <div className="pointer-events-none absolute inset-0 z-40 bg-[#09090b]/80 backdrop-blur-md flex items-center justify-center p-6">
+          <div className="px-8 py-7 rounded-2xl border border-white/25 bg-[#111115]/95 knight-composer-glow flex flex-col items-center gap-2.5 text-center max-w-sm">
+            <div className="w-10 h-10 rounded-full bg-white/[0.08] border border-white/15 flex items-center justify-center">
+              <Upload className="w-4 h-4 text-white" />
+            </div>
+            <div className="text-[14px] font-medium text-white">
+              Ordner, Dateien oder Bilder ablegen
+            </div>
+            <div className="text-[12px] text-zinc-400">
+              Bestehende Projekte bearbeiten, Referenz-Ordner einbinden oder Screenshots analysieren
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Subtle Centered Knight Background Watermark */}
       <div className="pointer-events-none select-none absolute inset-0 flex items-center justify-center z-0">
         <div
@@ -313,8 +455,52 @@ export function KnightChat() {
               }`}
             >
               {msg.role === 'user' ? (
-                <div className="max-w-[82%] px-4 py-2.5 rounded-2xl bg-white/[0.08] border border-white/[0.09] text-[13.5px] text-white leading-relaxed whitespace-pre-wrap">
-                  {msg.content}
+                <div className="max-w-[82%] px-4 py-2.5 rounded-2xl bg-white/[0.08] border border-white/[0.09] text-[13.5px] text-white leading-relaxed space-y-2">
+                  {msg.attachments && msg.attachments.length > 0 && (
+                    <div className="flex flex-wrap gap-2">
+                      {msg.attachments.map((att) =>
+                        att.kind === 'image' ? (
+                          att.previewDataUrl ? (
+                            <img
+                              key={att.id}
+                              src={att.previewDataUrl}
+                              alt={att.name}
+                              title={att.path}
+                              className="w-24 h-24 rounded-lg object-cover border border-white/15"
+                            />
+                          ) : (
+                            <span
+                              key={att.id}
+                              title={att.path}
+                              className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white/[0.06] border border-white/10 text-[11.5px] font-mono text-zinc-200"
+                            >
+                              <ImageIcon className="w-3 h-3 text-zinc-400" />
+                              {att.name}
+                            </span>
+                          )
+                        ) : (
+                          <span
+                            key={att.id}
+                            title={att.path}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.06] border border-white/10 text-[11.5px] font-mono text-zinc-200"
+                          >
+                            {att.kind === 'folder' ? (
+                              <FolderOpen className="w-3 h-3 text-zinc-400" />
+                            ) : (
+                              <FileText className="w-3 h-3 text-zinc-400" />
+                            )}
+                            <span>{att.name}</span>
+                            {att.kind === 'folder' && att.filesPreview.length > 0 && (
+                              <span className="text-[10px] text-zinc-400">
+                                ({att.filesPreview.length})
+                              </span>
+                            )}
+                          </span>
+                        )
+                      )}
+                    </div>
+                  )}
+                  <div className="whitespace-pre-wrap">{msg.content}</div>
                 </div>
               ) : (
                 <div className="w-full space-y-3">
@@ -631,17 +817,86 @@ export function KnightChat() {
             onSubmit={handleSubmit}
             className="rounded-2xl bg-[#111115]/95 backdrop-blur-xl knight-composer-glow p-3 space-y-2.5"
           >
+            {pendingAttachments.length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 pb-1">
+                {pendingAttachments.map((att) =>
+                  att.kind === 'image' ? (
+                    <div
+                      key={att.id}
+                      title={att.path}
+                      className="relative group rounded-lg overflow-hidden border border-white/15 bg-black/40"
+                    >
+                      {att.previewDataUrl ? (
+                        <img
+                          src={att.previewDataUrl}
+                          alt={att.name}
+                          className="w-12 h-12 object-cover"
+                        />
+                      ) : (
+                        <div className="w-12 h-12 flex items-center justify-center">
+                          <ImageIcon className="w-4 h-4 text-zinc-400" />
+                        </div>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingAttachments((prev) =>
+                            prev.filter((item) => item.id !== att.id)
+                          )
+                        }
+                        title="Entfernen"
+                        className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-black/80 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  ) : (
+                    <div
+                      key={att.id}
+                      title={att.path}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.06] border border-white/10 text-[11.5px] font-mono text-zinc-200 max-w-[240px]"
+                    >
+                      {att.kind === 'folder' ? (
+                        <FolderOpen className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                      ) : (
+                        <FileText className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                      )}
+                      <span className="truncate">{att.name}</span>
+                      {att.kind === 'folder' && att.filesPreview.length > 0 && (
+                        <span className="text-[10px] text-zinc-500 shrink-0">
+                          {att.filesPreview.length} Dateien
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPendingAttachments((prev) =>
+                            prev.filter((item) => item.id !== att.id)
+                          )
+                        }
+                        title="Entfernen"
+                        className="text-zinc-500 hover:text-white transition shrink-0 ml-0.5"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    </div>
+                  )
+                )}
+              </div>
+            )}
+
             <textarea
               rows={1}
               value={input}
               onChange={(e) => setInput(e.target.value)}
+              onPaste={handlePaste}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();
                   handleSubmit();
                 }
               }}
-              placeholder="Aufgabe an Knight... (/usage, /browser, /providers)"
+              placeholder="Aufgabe an Knight... (Ordner/Bilder hierher ziehen oder ⌘V)"
               className="w-full bg-transparent px-1.5 py-1 text-[13.5px] text-white placeholder:text-zinc-500 focus:outline-none resize-none max-h-36"
             />
 
@@ -709,7 +964,9 @@ export function KnightChat() {
 
                 <button
                   type="submit"
-                  disabled={chatLoading || !input.trim()}
+                  disabled={
+                    chatLoading || (!input.trim() && pendingAttachments.length === 0)
+                  }
                   className="p-2 rounded-xl bg-white text-black hover:bg-zinc-200 disabled:opacity-30 disabled:hover:bg-white transition"
                 >
                   <ArrowUp className="w-4 h-4" />

@@ -9,12 +9,29 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::providers::api::{complete_chat, ChatMessageInput};
+use crate::providers::api::{complete_chat, encode_base64, ChatMessageInput, ImagePayload};
 use crate::providers::cli::{build_augmented_path, run_cli_streaming, CliStreamEvent};
 use crate::state::{
-    AgentRun, AgentStatus, ApiProviderConfig, AppState, DiscoveredCli, KnightSettings, UsageEntry,
+    AgentRun, AgentStatus, ApiProviderConfig, AppState, DiscoveredCli, UsageEntry,
 };
 use crate::usage::{estimate_cost_usd, write_usage_json};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatAttachment {
+    pub id: String,
+    pub kind: String, // "folder" | "image" | "file"
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub preview_data_url: Option<String>,
+    #[serde(default)]
+    pub files_preview: Vec<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,7 +42,11 @@ pub struct ProposedSubtask {
     pub provider: Option<String>,
     pub model: Option<String>,
     #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
     pub stage: Option<u32>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,6 +80,8 @@ pub struct DispatchSubagentRequest {
     pub model: String,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,7 +136,8 @@ async fn invoke_knight_model(
     messages: &[ChatMessageInput],
     api_providers: &[ApiProviderConfig],
     clis: &[DiscoveredCli],
-    settings: &KnightSettings,
+    work_dir: &Path,
+    allow_direct_tools: bool,
 ) -> Result<(String, u64, u64, u64), String> {
     if let Some(api_cfg) = api_providers.iter().find(|p| p.id == provider_id) {
         let res = complete_chat(
@@ -132,16 +156,15 @@ async fn invoke_knight_model(
             .collect::<Vec<_>>()
             .join("\n\n");
         let full_prompt = format!("{system_prompt}\n\nConversation:\n{transcript}");
-        let knight_dir = PathBuf::from(&settings.projects_root).join("_knight");
-        let _ = fs::create_dir_all(&knight_dir);
+        let _ = fs::create_dir_all(work_dir);
         let (_tx, rx) = oneshot::channel();
         let out = run_cli_streaming(
             provider_id,
             &full_prompt,
             Some(model_id),
             reasoning_effort,
-            &knight_dir,
-            false,
+            work_dir,
+            allow_direct_tools,
             rx,
             |_| {},
         )
@@ -159,6 +182,7 @@ pub async fn run_knight_chat(
     state: &Arc<AppState>,
     user_message: String,
     history: Vec<ChatMessageInput>,
+    attachments: Vec<ChatAttachment>,
     override_provider: Option<String>,
     override_model: Option<String>,
     override_reasoning_effort: Option<String>,
@@ -214,17 +238,23 @@ Rules:
    - Currently active/focused project: `{}`.
    - Whenever the user asks to improve, change, fix, upgrade, or continue working on the current or an existing project, you MUST reuse that exact existing `projectSlug`! Only invent a new `projectSlug` when the user clearly starts a brand-new project.
 3. MINI-TASKS VS. SUB-AGENT DELEGATION (IMPORTANT):
-   - Handle **small direct shell/workspace tasks** YOURSELF using a ```knight-exec``` block instead of spawning a heavy Sub-Agent! Examples of mini-tasks you run directly: `git status`, `git add/commit/push`, `gh repo create` / `gh repo view`, running `npm test` or `node --check`, inspecting a folder/file, or checking CLI/tool availability.
-   - Schema for direct mini-task execution (NO sub-agent spawned; Knight will receive the command output and reply naturally to the user):
+   - Handle **small direct workspace/git/CLI mini-tasks** YOURSELF instead of spawning a heavy Sub-Agent! Examples: `git status`, `git init -b main && git add . && git commit`, `gh repo create ... --push`, `git push`, running `npm test` or `node --check`, or inspecting a file.
+   - If your own session has a shell/bash tool available, run those mini-task commands **directly** inside the target project subfolder (under `{}`) and report the real result in flowing prose.
+   - If your session has NO shell tool (e.g. a pure text API model or restricted mode), NEVER refuse or say "read-only" and NEVER ask the user to copy-paste commands — output ONE ```knight-exec``` block instead so Knight's host runtime runs the commands automatically and returns the real output to you:
 ```knight-exec
 {{
   "projectSlug": "optional-existing-slug-or-empty",
   "commands": ["git status -s", "gh repo view --json url"]
 }}
 ```
-   - Only emit ONE ```knight-exec``` block OR ONE ```knight-plan``` block (never both in the same reply). Do not tell the user technical JSON details — just say briefly what you're checking/running if needed, or go straight to the block.
-4. DELEGATION TO SUB-AGENTS (```knight-plan```):
-   - Delegate **substantial engineering work** (building apps/games, multi-file refactors, UI/3D work, deep codebase audits) to specialized Sub-Agents working inside subfolders of `{}`.
+   - NEVER output both ```knight-exec``` and ```knight-plan``` in the same reply, and NEVER tell the user about internal `knight-exec` / JSON syntax.
+4. ATTACHED FOLDERS, FILES & IMAGES:
+   - Users can drag-and-drop folders, files, or images directly into chat, or paste screenshots via Cmd+V.
+   - If the user attaches an existing **project folder** and asks to work on/fix/extend it, reuse its exact folder via `"workingDir": "/absolute/path"` in `knight-plan` tasks (and set `"projectSlug"` to its folder name).
+   - If the user attaches a folder as a **reference** for a new or active project, keep building in `~/Knight Projects/<projectSlug>` and pass the reference folder's exact path inside the sub-agent's `prompt` so the sub-agent can inspect it.
+   - If **images** are attached, either analyze them directly (when received as multimodal vision inputs) or inspect/pass their exact on-disk path.
+5. DELEGATION TO SUB-AGENTS (```knight-plan```):
+   - For **substantial engineering work** (building apps/games, multi-file refactors, UI/3D features, deep codebase audits), do NOT write code yourself — delegate execution to specialized Sub-Agents inside subfolders of `{}` (or an attached `"workingDir"`).
    - Available local CLIs: [{}]. Available configured APIs: [{}]. Default agent provider: `{}` (`{}`).
    - When delegating or opening tools, include ONE fenced JSON block tagged ```knight-plan``` at the end of your reply:
 ```knight-plan
@@ -244,7 +274,7 @@ Rules:
   ]
 }}
 ```
-   - Use `"stage": 1`, `"stage": 2`, etc. when tasks should run sequentially as a pipeline. Only include `actions` (`open_usage_counter`, `open_browser` with `url`) when actually requested/appropriate. If the user is just chatting or asking a question, reply directly without any fenced command block."#,
+   - Use `"stage": 1`, `"stage": 2`, etc. when tasks should run sequentially as a pipeline. Optional `"workingDir"` on a task overrides the workspace path when working directly inside a user-dropped external folder. Only include `actions` (`open_usage_counter`, `open_browser` with `url`) when actually requested/appropriate. If the user is just chatting or asking a question, reply directly without any fenced command block."#,
         settings.projects_root,
         if existing_projects.is_empty() {
             "none yet".to_string()
@@ -252,6 +282,7 @@ Rules:
             existing_projects.join(", ")
         },
         clean_active_project.as_deref().unwrap_or("none"),
+        settings.projects_root,
         settings.projects_root,
         if cli_summary.is_empty() {
             "none detected".to_string()
@@ -269,12 +300,30 @@ Rules:
         settings.default_agent_model,
     );
 
+    let (attached_context, attached_images) = build_attachment_payloads(&attachments);
+    let effective_user_content = if attached_context.is_empty() {
+        user_message.clone()
+    } else {
+        format!("{user_message}\n\n{attached_context}")
+    };
+
     let mut messages = history;
     messages.push(ChatMessageInput {
         role: "user".to_string(),
-        content: user_message.clone(),
+        content: effective_user_content,
+        images: attached_images,
     });
 
+    let knight_work_dir = if clean_active_project.is_some() {
+        resolve_safe_exec_dir(&settings.projects_root, clean_active_project.as_deref())
+    } else if let Some(folder_att) = attachments
+        .iter()
+        .find(|a| a.kind == "folder" && Path::new(&a.path).is_dir())
+    {
+        PathBuf::from(&folder_att.path)
+    } else {
+        resolve_safe_exec_dir(&settings.projects_root, None)
+    };
     let (mut raw_text, mut input_tokens, mut cached_tokens, mut output_tokens) = invoke_knight_model(
         &provider_id,
         &model_id,
@@ -283,7 +332,8 @@ Rules:
         &messages,
         &api_providers,
         &clis,
-        &settings,
+        &knight_work_dir,
+        settings.auto_approve_cli_edits,
     )
     .await?;
 
@@ -307,6 +357,7 @@ Rules:
                 } else {
                     text_after_exec_strip
                 },
+                images: Vec::new(),
             });
             followup_messages.push(ChatMessageInput {
                 role: "user".to_string(),
@@ -315,6 +366,7 @@ Rules:
                     exec_dir.display(),
                     cmd_output
                 ),
+                images: Vec::new(),
             });
 
             if let Ok((followup_text, in2, cache2, out2)) = invoke_knight_model(
@@ -325,7 +377,8 @@ Rules:
                 &followup_messages,
                 &api_providers,
                 &clis,
-                &settings,
+                &exec_dir,
+                false,
             )
             .await
             {
@@ -533,10 +586,31 @@ pub async fn dispatch_subagent_task(
     let api_providers = state.api_providers.lock().await.clone();
     let preview_port = *state.preview_port.lock().await;
 
-    let slug = sanitize_slug(&req.project_slug);
-    let project_dir = PathBuf::from(&settings.projects_root).join(&slug);
-    fs::create_dir_all(&project_dir)
-        .map_err(|e| format!("Failed creating project directory: {e}"))?;
+    let custom_dir = req
+        .working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir());
+
+    let (slug, project_dir, inside_projects_root) = if let Some(dir) = custom_dir {
+        let derived_slug = if req.project_slug.trim().is_empty() {
+            dir.file_name()
+                .and_then(|n| n.to_str())
+                .map(sanitize_slug)
+                .unwrap_or_else(|| sanitize_slug("external-project"))
+        } else {
+            sanitize_slug(&req.project_slug)
+        };
+        let inside = dir.starts_with(Path::new(&settings.projects_root));
+        (derived_slug, dir, inside)
+    } else {
+        let s = sanitize_slug(&req.project_slug);
+        let dir = PathBuf::from(&settings.projects_root).join(&s);
+        fs::create_dir_all(&dir).map_err(|e| format!("Failed creating project directory: {e}"))?;
+        (s, dir, true)
+    };
 
     let agent_id = Uuid::new_v4().to_string();
     let started_at = Utc::now();
@@ -641,6 +715,7 @@ IMPORTANT RUNTIME RULE:
             let msgs = vec![ChatMessageInput {
                 role: "user".to_string(),
                 content: req.prompt.clone(),
+                images: Vec::new(),
             }];
             {
                 let mut agents = state.agents.lock().await;
@@ -841,7 +916,11 @@ IMPORTANT RUNTIME RULE:
         } else {
             0.0
         };
-        let preview_url = detect_preview_url(&project_dir, &slug, preview_port, &summary_text);
+        let preview_url = if inside_projects_root {
+            detect_preview_url(&project_dir, &slug, preview_port, &summary_text)
+        } else {
+            detect_preview_url(&project_dir, &slug, 0, &summary_text)
+        };
 
         let (knight_note, suggest_browser) = generate_knight_review(
             &state,
@@ -1178,6 +1257,69 @@ fn send_native_notification(title: &str, body: &str) {
     }
 }
 
+fn build_attachment_payloads(attachments: &[ChatAttachment]) -> (String, Vec<ImagePayload>) {
+    if attachments.is_empty() {
+        return (String::new(), Vec::new());
+    }
+    let mut lines = vec!["[ATTACHED CONTEXT]".to_string()];
+    let mut images = Vec::new();
+    const MAX_IMAGE_BYTES: u64 = 15 * 1024 * 1024;
+
+    for att in attachments {
+        match att.kind.as_str() {
+            "folder" => {
+                let files_hint = if att.files_preview.is_empty() {
+                    "empty or nested".to_string()
+                } else {
+                    att.files_preview.iter().take(16).cloned().collect::<Vec<_>>().join(", ")
+                };
+                lines.push(format!(
+                    "- Folder `{}` at `{}` (files: {})",
+                    att.name, att.path, files_hint
+                ));
+            }
+            "image" => {
+                lines.push(format!("- Image `{}` saved at `{}`", att.name, att.path));
+                if let Some(data_url) = &att.preview_data_url {
+                    if let Some((meta, b64)) = data_url.split_once(";base64,") {
+                        let mime = meta
+                            .strip_prefix("data:")
+                            .map(str::to_string)
+                            .or_else(|| att.mime_type.clone())
+                            .unwrap_or_else(|| "image/png".to_string());
+                        if !b64.is_empty() {
+                            images.push(ImagePayload {
+                                mime_type: mime,
+                                base64_data: b64.to_string(),
+                            });
+                            continue;
+                        }
+                    }
+                }
+                if let Ok(meta) = fs::metadata(&att.path) {
+                    if meta.len() <= MAX_IMAGE_BYTES {
+                        if let Ok(bytes) = fs::read(&att.path) {
+                            let mime = att
+                                .mime_type
+                                .clone()
+                                .unwrap_or_else(|| "image/png".to_string());
+                            images.push(ImagePayload {
+                                mime_type: mime,
+                                base64_data: encode_base64(&bytes),
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {
+                lines.push(format!("- File `{}` at `{}`", att.name, att.path));
+            }
+        }
+    }
+
+    (lines.join("\n"), images)
+}
+
 pub fn parse_review_response(raw: &str, preview_available: bool) -> (String, bool) {
     let trimmed = raw.trim();
     let lower = trimmed.to_lowercase();
@@ -1263,6 +1405,7 @@ async fn generate_knight_review(
         summary.chars().take(800).collect::<String>()
     );
 
+    let review_dir = PathBuf::from(&settings.projects_root).join("_knight");
     match invoke_knight_model(
         &settings.knight_provider,
         &settings.knight_model,
@@ -1271,10 +1414,12 @@ async fn generate_knight_review(
         &[ChatMessageInput {
             role: "user".to_string(),
             content: review_prompt,
+            images: Vec::new(),
         }],
         &api_providers,
         &clis,
-        &settings,
+        &review_dir,
+        false,
     )
     .await
     {

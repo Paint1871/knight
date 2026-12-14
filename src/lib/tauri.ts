@@ -3,6 +3,7 @@ import type {
   AgentRun,
   ApiProviderConfig,
   BootstrapState,
+  ChatAttachment,
   ChatSession,
   DiscoveredCli,
   KnightChatResponse,
@@ -39,12 +40,25 @@ export async function testApiProvider(provider: ApiProviderConfig): Promise<stri
 export async function knightChat(params: {
   message: string;
   history: { role: string; content: string }[];
+  attachments?: ChatAttachment[];
   provider?: string;
   model?: string;
   reasoningEffort?: string;
   activeProjectSlug?: string;
 }): Promise<KnightChatResponse> {
   return invoke('knight_chat', params);
+}
+
+export async function inspectDroppedPaths(paths: string[]): Promise<ChatAttachment[]> {
+  return invoke('inspect_dropped_paths', { paths });
+}
+
+export async function savePastedImage(
+  bytes: number[],
+  mimeType: string,
+  fileName?: string
+): Promise<ChatAttachment> {
+  return invoke('save_pasted_image', { bytes, mimeType, fileName });
 }
 
 export async function dispatchSubagent(request: {
@@ -54,6 +68,7 @@ export async function dispatchSubagent(request: {
   provider: string;
   model: string;
   reasoningEffort?: string;
+  workingDir?: string;
 }): Promise<AgentRun> {
   return invoke('dispatch_subagent', { request });
 }

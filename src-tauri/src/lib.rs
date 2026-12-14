@@ -13,10 +13,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::browser::{open_in_external_browser, open_native_webview_window, start_preview_server};
 use crate::orchestrator::{
-    collect_project_files, dispatch_subagent_task, run_knight_chat, DispatchSubagentRequest,
-    KnightChatResponse,
+    collect_project_files, dispatch_subagent_task, run_knight_chat, ChatAttachment,
+    DispatchSubagentRequest, KnightChatResponse,
 };
-use crate::providers::api::{test_provider_connection, ChatMessageInput};
+use crate::providers::api::{encode_base64, test_provider_connection, ChatMessageInput};
 use crate::providers::cli::discover_clis;
 use crate::state::{
     AgentRun, ApiProviderConfig, AppState, ChatSession, DiscoveredCli, KnightSettings, ProjectInfo,
@@ -212,6 +212,7 @@ async fn knight_chat(
     state: State<'_, Arc<AppState>>,
     message: String,
     history: Vec<ChatMessageInput>,
+    attachments: Option<Vec<ChatAttachment>>,
     provider: Option<String>,
     model: Option<String>,
     reasoning_effort: Option<String>,
@@ -222,12 +223,159 @@ async fn knight_chat(
         state.inner(),
         message,
         history,
+        attachments.unwrap_or_default(),
         provider,
         model,
         reasoning_effort,
         active_project_slug,
     )
     .await
+}
+
+fn image_mime_for_path(path: &Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        _ => None,
+    }
+}
+
+pub fn inspect_dropped_paths_sync(paths: &[String]) -> Vec<ChatAttachment> {
+    const MAX_PREVIEW_BYTES: u64 = 15 * 1024 * 1024;
+    let mut out = Vec::new();
+
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let p = Path::new(trimmed);
+        if !p.exists() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(trimmed)
+            .to_string();
+        let abs_str = p
+            .canonicalize()
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_string();
+
+        if p.is_dir() {
+            let files_preview = collect_project_files(p).into_iter().take(24).collect();
+            out.push(ChatAttachment {
+                id: uuid::Uuid::new_v4().to_string(),
+                kind: "folder".to_string(),
+                name,
+                path: abs_str,
+                mime_type: None,
+                preview_data_url: None,
+                files_preview,
+                size_bytes: None,
+            });
+        } else if p.is_file() {
+            let size = fs::metadata(p).map(|m| m.len()).ok();
+            if let Some(mime) = image_mime_for_path(p) {
+                let preview_data_url = if size.unwrap_or(u64::MAX) <= MAX_PREVIEW_BYTES {
+                    fs::read(p)
+                        .ok()
+                        .map(|bytes| format!("data:{mime};base64,{}", encode_base64(&bytes)))
+                } else {
+                    None
+                };
+                out.push(ChatAttachment {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    kind: "image".to_string(),
+                    name,
+                    path: abs_str,
+                    mime_type: Some(mime.to_string()),
+                    preview_data_url,
+                    files_preview: Vec::new(),
+                    size_bytes: size,
+                });
+            } else {
+                out.push(ChatAttachment {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    kind: "file".to_string(),
+                    name,
+                    path: abs_str,
+                    mime_type: None,
+                    preview_data_url: None,
+                    files_preview: Vec::new(),
+                    size_bytes: size,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[tauri::command]
+async fn inspect_dropped_paths(paths: Vec<String>) -> Result<Vec<ChatAttachment>, String> {
+    Ok(inspect_dropped_paths_sync(&paths))
+}
+
+#[tauri::command]
+async fn save_pasted_image(
+    state: State<'_, Arc<AppState>>,
+    bytes: Vec<u8>,
+    mime_type: String,
+    file_name: Option<String>,
+) -> Result<ChatAttachment, String> {
+    const MAX_PASTE_BYTES: usize = 15 * 1024 * 1024;
+    if bytes.is_empty() {
+        return Err("Clipboard image was empty.".to_string());
+    }
+    if bytes.len() > MAX_PASTE_BYTES {
+        return Err("Clipboard image exceeds 15 MB limit.".to_string());
+    }
+
+    let clean_mime = match mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/webp" => "image/webp",
+        "image/gif" => "image/gif",
+        _ => "image/png",
+    };
+    let ext = match clean_mime {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        _ => "png",
+    };
+
+    let root = state.settings.lock().await.projects_root.clone();
+    let attach_dir = PathBuf::from(&root).join("_knight").join("attachments");
+    fs::create_dir_all(&attach_dir)
+        .map_err(|e| format!("Failed creating attachments directory: {e}"))?;
+
+    let id = uuid::Uuid::new_v4().to_string();
+    let ts = chrono::Utc::now().timestamp();
+    let default_name = format!("paste-{ts}-{}.{}", &id[..6], ext);
+    let display_name = file_name
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_name.clone());
+    let file_path = attach_dir.join(&default_name);
+    fs::write(&file_path, &bytes).map_err(|e| format!("Failed saving pasted image: {e}"))?;
+
+    let preview_data_url = format!("data:{clean_mime};base64,{}", encode_base64(&bytes));
+
+    Ok(ChatAttachment {
+        id,
+        kind: "image".to_string(),
+        name: display_name,
+        path: file_path.to_string_lossy().to_string(),
+        mime_type: Some(clean_mime.to_string()),
+        preview_data_url: Some(preview_data_url),
+        files_preview: Vec::new(),
+        size_bytes: Some(bytes.len() as u64),
+    })
 }
 
 #[tauri::command]
@@ -535,6 +683,8 @@ pub fn run() {
             save_api_provider,
             test_api_provider,
             knight_chat,
+            inspect_dropped_paths,
+            save_pasted_image,
             dispatch_subagent,
             cancel_subagent,
             list_agents,
@@ -758,5 +908,42 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_root);
         let _ = fs::remove_dir_all(&temp_fallback);
+    }
+
+    #[test]
+    fn test_encode_base64_and_inspect_dropped_paths() {
+        assert_eq!(encode_base64(b"Knight"), "S25pZ2h0");
+        assert_eq!(encode_base64(b"hi"), "aGk=");
+        assert_eq!(encode_base64(b""), "");
+
+        let temp_root = std::env::temp_dir().join(format!("knight_drop_{}", uuid::Uuid::new_v4()));
+        let folder = temp_root.join("sample-proj");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("index.html"), "<h1>ok</h1>").unwrap();
+        let img_path = temp_root.join("shot.png");
+        fs::write(&img_path, &[137u8, 80, 78, 71, 13, 10, 26, 10]).unwrap();
+        let txt_path = temp_root.join("notes.txt");
+        fs::write(&txt_path, "hello").unwrap();
+
+        let items = inspect_dropped_paths_sync(&[
+            folder.to_string_lossy().to_string(),
+            img_path.to_string_lossy().to_string(),
+            txt_path.to_string_lossy().to_string(),
+            temp_root.join("missing.txt").to_string_lossy().to_string(),
+        ]);
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].kind, "folder");
+        assert_eq!(items[0].files_preview, vec!["index.html"]);
+        assert_eq!(items[1].kind, "image");
+        assert_eq!(items[1].mime_type.as_deref(), Some("image/png"));
+        assert!(items[1]
+            .preview_data_url
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(items[2].kind, "file");
+        assert_eq!(items[2].size_bytes, Some(5));
+
+        let _ = fs::remove_dir_all(&temp_root);
     }
 }
