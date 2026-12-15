@@ -7,8 +7,10 @@ import {
   FolderOpen,
   Globe,
   MessageSquarePlus,
+  Play,
   Search,
   Settings,
+  Sparkles,
   Square,
   Zap,
 } from 'lucide-react';
@@ -41,6 +43,11 @@ export function CommandPalette() {
     saveSettings,
     discoveredClis,
     apiProviders,
+    presets,
+    devServers,
+    startDevServer,
+    stopDevServer,
+    sendMessage,
   } = useKnightStore();
 
   const [query, setQuery] = useState('');
@@ -73,6 +80,24 @@ export function CommandPalette() {
         icon: Activity,
         run: () => {
           openLiveUsagePage();
+        },
+      },
+      {
+        id: 'toggle-knight-mode',
+        section: 'Aktionen',
+        label:
+          settings?.knightMode === 'direct'
+            ? 'Modus wechseln → Orchestrator (Knight plant)'
+            : 'Modus wechseln → Direkt (Prompt 1:1 an Sub-Agent)',
+        hint: settings?.knightMode === 'direct' ? 'Direkt' : 'Orchestrator',
+        icon: Bot,
+        run: () => {
+          if (settings) {
+            saveSettings({
+              ...settings,
+              knightMode: settings.knightMode === 'direct' ? 'orchestrator' : 'direct',
+            });
+          }
         },
       },
       {
@@ -161,6 +186,37 @@ export function CommandPalette() {
           run: () => openInBrowserPane(p.previewUrl!),
         });
       }
+      if (p.hasPackageJson) {
+        const running = devServers.some((d) => d.projectSlug === p.slug && d.running);
+        out.push({
+          id: `proj-dev-${p.slug}`,
+          section: 'Dev-Server',
+          label: running ? `Dev-Server stoppen: ${p.slug}` : `Dev-Server starten: ${p.slug}`,
+          hint: running ? 'Läuft' : 'Start',
+          icon: running ? Square : Play,
+          run: () => {
+            if (running) {
+              stopDevServer(p.slug);
+            } else {
+              startDevServer(p.slug);
+            }
+          },
+        });
+      }
+    }
+
+    for (const preset of presets) {
+      out.push({
+        id: `preset-${preset.id}`,
+        section: 'Workflow-Presets',
+        label: preset.name,
+        hint: preset.reasoningEffort || 'Preset',
+        icon: Sparkles,
+        run: () => {
+          setActiveTab('command');
+          sendMessage(preset.promptTemplate);
+        },
+      });
     }
 
     for (const s of sessions.slice(0, 10)) {
@@ -220,16 +276,21 @@ export function CommandPalette() {
     agents,
     apiProviders,
     cancelAgent,
+    devServers,
     discoveredClis,
     newSession,
     openInBrowserPane,
     openLiveUsagePage,
+    presets,
     projects,
     saveSettings,
+    sendMessage,
     sessions,
     setActiveProjectSlug,
     setActiveTab,
     settings,
+    startDevServer,
+    stopDevServer,
     switchSession,
   ]);
 

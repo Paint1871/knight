@@ -3,19 +3,22 @@ import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
   Activity,
   ArrowUp,
+  BookmarkPlus,
   Bot,
   Check,
   ChevronDown,
   ExternalLink,
+  FileDiff,
   FileText,
   FolderOpen,
   Globe,
   Image as ImageIcon,
+  Layers,
   Loader2,
   Mic,
   PanelRight,
   Play,
-  Search,
+  RotateCcw,
   Sparkles,
   Square,
   Terminal,
@@ -31,7 +34,8 @@ import {
   transcribeAudio,
 } from '../lib/tauri';
 import { useKnightStore } from '../store/knightStore';
-import type { ChatAttachment, ProposedSubtask } from '../types/knight';
+import type { AgentRun, ChatAttachment, ProposedSubtask } from '../types/knight';
+import { DiffModal } from './DiffModal';
 import { MarkdownText } from './MarkdownText';
 import { ModelPicker } from './ModelPicker';
 
@@ -39,11 +43,16 @@ export function KnightChat() {
   const {
     messages,
     chatLoading,
+    streamingReply,
+    streamingStatus,
     sendMessage,
     dispatchTask,
     dispatchAllTasks,
+    resumePipelineFromStage,
     settings,
     saveSettings,
+    presets,
+    savePreset,
     usage,
     browserOpen,
     openInBrowserPane,
@@ -60,22 +69,41 @@ export function KnightChat() {
     collapsedPlans,
     setTaskOverride,
     togglePlanCollapsed,
-    setCommandPaletteOpen,
+    focusComposerTick,
     nowTick,
   } = useKnightStore();
 
   const [input, setInput] = useState('');
   const [pendingAttachments, setPendingAttachments] = useState<ChatAttachment[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
+  const [presetsOpen, setPresetsOpen] = useState(false);
+  const [diffAgent, setDiffAgent] = useState<AgentRun | null>(null);
   const [sttNoticeOpen, setSttNoticeOpen] = useState(false);
   const [recording, setRecording] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [sttError, setSttError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<BlobPart[]>([]);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const pttActiveRef = useRef(false);
+
+  // Auto-focus composer when global Option+Shift+K shortcut triggers
+  useEffect(() => {
+    if (focusComposerTick > 0) {
+      setTimeout(() => textareaRef.current?.focus(), 40);
+    }
+  }, [focusComposerTick]);
+
+  // Keep feed scrolled smoothly during live token streaming
+  useEffect(() => {
+    if (chatLoading && streamingReply) {
+      scrollRef.current?.scrollTo({
+        top: scrollRef.current.scrollHeight,
+      });
+    }
+  }, [chatLoading, streamingReply]);
 
   const runningAgents = agents.filter(
     (a) => a.status === 'running' || a.status === 'queued'
@@ -296,18 +324,30 @@ export function KnightChat() {
     return () => window.removeEventListener('paste', onWindowPaste);
   }, []);
 
+  const isDirectMode = settings?.knightMode === 'direct';
+
   const handleKnightModelChange = async (
     provider: string,
     model: string,
     reasoningEffort?: string
   ) => {
     if (!settings) return;
-    await saveSettings({
-      ...settings,
-      knightProvider: provider,
-      knightModel: model,
-      knightReasoningEffort: reasoningEffort ?? settings.knightReasoningEffort,
-    });
+    if (isDirectMode) {
+      await saveSettings({
+        ...settings,
+        defaultAgentProvider: provider,
+        defaultAgentModel: model,
+        defaultAgentReasoningEffort:
+          reasoningEffort ?? settings.defaultAgentReasoningEffort,
+      });
+    } else {
+      await saveSettings({
+        ...settings,
+        knightProvider: provider,
+        knightModel: model,
+        knightReasoningEffort: reasoningEffort ?? settings.knightReasoningEffort,
+      });
+    }
   };
 
   const handleSubmit = async (e?: React.FormEvent) => {
@@ -398,29 +438,14 @@ export function KnightChat() {
 
         <div className="flex items-center gap-2 shrink-0">
           <button
-            onClick={() => setCommandPaletteOpen(true)}
-            title="Command Palette (⌘K)"
-            className="hidden sm:flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-[11px] font-mono text-zinc-400 hover:text-white transition"
-          >
-            <Search className="w-3 h-3" />
-            <span>⌘K</span>
-          </button>
-
-          <button
             onClick={() => openLiveUsagePage()}
             title="Live Usage Counter im Browser öffnen"
             className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-[11.5px] font-mono text-zinc-300 transition"
           >
             <Activity className="w-3.5 h-3.5 text-zinc-400" />
-            <span>{(usage?.totalTokens ?? 0).toLocaleString()} tok</span>
-            {(usage?.averageTokensPerSecond ?? 0) > 0 && (
-              <>
-                <span className="text-zinc-500">·</span>
-                <span>{usage!.averageTokensPerSecond.toFixed(1)} tok/s</span>
-              </>
-            )}
+            <span>{formatCompactNumber(usage?.totalTokens ?? 0)} tok</span>
             <span className="text-zinc-500">·</span>
-            <span>${(usage?.totalEstimatedCostUsd ?? 0).toFixed(4)}</span>
+            <span>${(usage?.totalEstimatedCostUsd ?? 0).toFixed(2)}</span>
           </button>
 
           <button
@@ -520,7 +545,7 @@ export function KnightChat() {
                     </div>
                   </div>
 
-                  {/* Proposed Sub-Agent Tasks Card */}
+                  {/* Proposed Sub-Agent Tasks Card with Stage Stepper & Resume */}
                   {msg.proposedTasks && msg.proposedTasks.length > 0 && (() => {
                     const tasks = msg.proposedTasks;
                     const isCollapsed = !!collapsedPlans[msg.id];
@@ -536,9 +561,26 @@ export function KnightChat() {
                       (a) => a?.status === 'completed'
                     ).length;
                     const failedCount = linkedAgents.filter(
-                      (a) => a?.status === 'failed'
+                      (a) => a?.status === 'failed' || a?.status === 'cancelled'
                     ).length;
                     const allStarted = startedCount === tasks.length;
+
+                    const stageNumbers = Array.from(
+                      new Set(tasks.map((t) => t.stage ?? 1))
+                    ).sort((a, b) => a - b);
+                    const hasPipeline = stageNumbers.length > 1;
+                    const firstIncompleteStage = stageNumbers.find((st) =>
+                      tasks.some((t, i) => {
+                        if ((t.stage ?? 1) !== st) return false;
+                        const ag = linkedAgents[i];
+                        return !ag || ag.status !== 'completed';
+                      })
+                    );
+                    const canResumeStage =
+                      firstIncompleteStage !== undefined &&
+                      startedCount > 0 &&
+                      runningCount === 0 &&
+                      (failedCount > 0 || startedCount < tasks.length);
 
                     return (
                       <div className="ml-9 rounded-xl bg-[#0f0f13]/95 border border-white/[0.09]">
@@ -562,37 +604,99 @@ export function KnightChat() {
                                 · {startedCount}/{tasks.length} gestartet
                                 {runningCount > 0 ? ` · ${runningCount} läuft` : ''}
                                 {completedCount > 0 ? ` · ${completedCount} fertig` : ''}
-                                {failedCount > 0 ? ` · ${failedCount} failed` : ''}
+                                {failedCount > 0 ? ` · ${failedCount} abgebrochen` : ''}
                               </span>
                             )}
                           </button>
 
-                          {allStarted ? (
-                            <span className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/[0.06] border border-white/[0.08] text-[11.5px] text-white/75 shrink-0">
-                              <Check className="w-3 h-3" />
-                              Gestartet
-                            </span>
-                          ) : (
-                            <button
-                              onClick={() => {
-                                const resolved = tasks.map((t, idx) => {
-                                  const sel = getTaskSelection(`${msg.id}-${idx}`, t);
-                                  return {
-                                    ...t,
-                                    provider: sel.provider,
-                                    model: sel.model,
-                                    reasoningEffort: sel.reasoningEffort,
-                                  };
-                                });
-                                dispatchAllTasks(resolved, msg.id);
-                              }}
-                              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white text-black text-[11.5px] font-medium hover:bg-zinc-200 transition shrink-0"
-                            >
-                              <Play className="w-3 h-3" />
-                              Alle starten
-                            </button>
-                          )}
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {canResumeStage && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  resumePipelineFromStage(tasks, msg.id, firstIncompleteStage!)
+                                }
+                                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white text-black text-[11.5px] font-medium hover:bg-zinc-200 transition"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Ab Stufe {firstIncompleteStage} fortsetzen
+                              </button>
+                            )}
+                            {allStarted && !canResumeStage ? (
+                              <span className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/[0.06] border border-white/[0.08] text-[11.5px] text-white/75 shrink-0">
+                                <Check className="w-3 h-3" />
+                                Gestartet
+                              </span>
+                            ) : !canResumeStage ? (
+                              <button
+                                onClick={() => {
+                                  const resolved = tasks.map((t, idx) => {
+                                    const sel = getTaskSelection(`${msg.id}-${idx}`, t);
+                                    return {
+                                      ...t,
+                                      provider: sel.provider,
+                                      model: sel.model,
+                                      reasoningEffort: sel.reasoningEffort,
+                                    };
+                                  });
+                                  dispatchAllTasks(resolved, msg.id);
+                                }}
+                                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white text-black text-[11.5px] font-medium hover:bg-zinc-200 transition shrink-0"
+                              >
+                                <Play className="w-3 h-3" />
+                                Alle starten
+                              </button>
+                            ) : null}
+                          </div>
                         </div>
+
+                        {hasPipeline && (
+                          <div className="px-4 py-2 border-t border-white/[0.06] flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
+                            {stageNumbers.map((st, sIdx) => {
+                              const stAgents = tasks
+                                .map((t, i) => ((t.stage ?? 1) === st ? linkedAgents[i] : 'skip'))
+                                .filter((x): x is AgentRun | undefined => x !== 'skip');
+                              const allDone =
+                                stAgents.length > 0 &&
+                                stAgents.every((a) => a?.status === 'completed');
+                              const anyRun = stAgents.some(
+                                (a) => a?.status === 'running' || a?.status === 'queued'
+                              );
+                              const anyFail = stAgents.some(
+                                (a) => a?.status === 'failed' || a?.status === 'cancelled'
+                              );
+                              return (
+                                <div key={st} className="flex items-center gap-1.5">
+                                  <span
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border ${
+                                      allDone
+                                        ? 'bg-white/[0.08] border-white/15 text-zinc-200'
+                                        : anyRun
+                                        ? 'bg-white text-black border-white font-medium'
+                                        : anyFail
+                                        ? 'bg-rose-500/10 border-rose-500/30 text-rose-200'
+                                        : 'bg-white/[0.02] border-white/[0.06] text-zinc-500'
+                                    }`}
+                                  >
+                                    <span>Stufe {st}</span>
+                                    <span>
+                                      {allDone
+                                        ? '✓'
+                                        : anyRun
+                                        ? '●'
+                                        : anyFail
+                                        ? '!'
+                                        : '○'}
+                                    </span>
+                                  </span>
+                                  {sIdx < stageNumbers.length - 1 && (
+                                    <span className="text-zinc-600">→</span>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
 
                         {!isCollapsed && (
                           <div className="divide-y divide-white/[0.06] border-t border-white/[0.08]">
@@ -603,6 +707,9 @@ export function KnightChat() {
                               const isRunning =
                                 linkedAgent?.status === 'running' ||
                                 linkedAgent?.status === 'queued';
+                              const isRetryable =
+                                linkedAgent?.status === 'failed' ||
+                                linkedAgent?.status === 'cancelled';
 
                               return (
                                 <div key={key} className="p-3.5 space-y-2">
@@ -613,7 +720,7 @@ export function KnightChat() {
                                       </span>
                                       {task.stage && task.stage > 1 && (
                                         <span className="ml-2 px-1.5 py-0.5 rounded bg-white/[0.05] border border-white/[0.08] text-[10px] font-mono text-zinc-300">
-                                          Stage {task.stage}
+                                          Stufe {task.stage}
                                         </span>
                                       )}
                                       <span className="ml-2 text-[11px] font-mono text-zinc-500">
@@ -636,24 +743,48 @@ export function KnightChat() {
                                         }
                                       />
                                       {linkedAgent ? (
-                                        <button
-                                          onClick={() => {
-                                            setSelectedAgentId(linkedAgent.id);
-                                            setActiveTab('agents');
-                                          }}
-                                          className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 text-[11.5px] text-white/85 transition"
-                                        >
-                                          {isRunning && (
-                                            <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+                                        <div className="flex items-center gap-1.5">
+                                          {isRetryable && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                dispatchTask(
+                                                  {
+                                                    ...task,
+                                                    provider: sel.provider,
+                                                    model: sel.model,
+                                                    reasoningEffort: sel.reasoningEffort,
+                                                    prompt: `Fortsetzung nach Unterbrechung: Prüfe zuerst die bereits vorhandenen Dateien im Projektordner und stelle nur noch die fehlenden Teile fertig.\n\n${task.prompt}`,
+                                                  },
+                                                  key
+                                                )
+                                              }
+                                              title="Task fortsetzen / wiederholen"
+                                              className="flex items-center gap-1 px-2 py-1 rounded-md bg-white text-black text-[11.5px] font-medium hover:bg-zinc-200 transition"
+                                            >
+                                              <RotateCcw className="w-3 h-3" />
+                                              Retry
+                                            </button>
                                           )}
-                                          <span>
-                                            {isRunning
-                                              ? 'Läuft'
-                                              : linkedAgent.status === 'completed'
-                                              ? 'Fertig ✓'
-                                              : linkedAgent.status}
-                                          </span>
-                                        </button>
+                                          <button
+                                            onClick={() => {
+                                              setSelectedAgentId(linkedAgent.id);
+                                              setActiveTab('agents');
+                                            }}
+                                            className="flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white/[0.06] hover:bg-white/[0.11] border border-white/10 text-[11.5px] text-white/85 transition"
+                                          >
+                                            {isRunning && (
+                                              <span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" />
+                                            )}
+                                            <span>
+                                              {isRunning
+                                                ? 'Läuft'
+                                                : linkedAgent.status === 'completed'
+                                                ? 'Fertig ✓'
+                                                : linkedAgent.status}
+                                            </span>
+                                          </button>
+                                        </div>
                                       ) : (
                                         <button
                                           onClick={() =>
@@ -725,6 +856,18 @@ export function KnightChat() {
                               </button>
                             </>
                           )}
+                          {ca.checkpointId &&
+                            ca.modifiedFiles &&
+                            ca.modifiedFiles.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setDiffAgent(ca)}
+                                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/[0.04] hover:bg-white/[0.09] border border-white/[0.08] text-[11.5px] text-zinc-300 hover:text-white transition"
+                              >
+                                <FileDiff className="w-3 h-3" />
+                                Diff ({ca.modifiedFiles.length})
+                              </button>
+                            )}
                           <button
                             onClick={() => {
                               setSelectedAgentId(ca.id);
@@ -745,9 +888,22 @@ export function KnightChat() {
           ))}
 
           {chatLoading && (
-            <div className="flex items-center gap-3 text-[12.5px] text-zinc-400">
-              <div className="w-2 h-2 rounded-full bg-white knight-orb animate-pulse" />
-              Knight evaluiert Aufgabe...
+            <div className="w-full space-y-2">
+              <div className="flex items-start gap-3">
+                <div className="w-6 h-6 rounded-full bg-white/[0.07] border border-white/15 flex items-center justify-center shrink-0 mt-0.5">
+                  <Sparkles className="w-3 h-3 text-white animate-pulse" />
+                </div>
+                <div className="flex-1 min-w-0 space-y-2">
+                  {streamingReply ? (
+                    <MarkdownText content={streamingReply} />
+                  ) : (
+                    <div className="flex items-center gap-2.5 text-[12.5px] text-zinc-400 pt-0.5">
+                      <span className="w-1.5 h-1.5 rounded-full bg-white knight-orb animate-pulse" />
+                      <span>{streamingStatus || 'Knight denkt nach...'}</span>
+                    </div>
+                  )}
+                </div>
+              </div>
             </div>
           )}
         </div>
@@ -886,6 +1042,7 @@ export function KnightChat() {
             )}
 
             <textarea
+              ref={textareaRef}
               rows={1}
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -896,41 +1053,155 @@ export function KnightChat() {
                   handleSubmit();
                 }
               }}
-              placeholder="Aufgabe an Knight... (Ordner/Bilder hierher ziehen oder ⌘V)"
+              placeholder={
+                isDirectMode ? 'Direkt an Sub-Agent...' : 'Aufgabe an Knight...'
+              }
               className="w-full bg-transparent px-1.5 py-1 text-[13.5px] text-white placeholder:text-zinc-500 focus:outline-none resize-none max-h-36"
             />
 
             <div className="flex items-center justify-between gap-2 pt-0.5">
               <div className="flex items-center gap-1.5">
-                <ModelPicker
-                  provider={settings?.knightProvider || 'claude'}
-                  model={settings?.knightModel || 'opus'}
-                  reasoningEffort={settings?.knightReasoningEffort}
-                  onChange={handleKnightModelChange}
-                  direction="up"
-                />
-
                 <button
                   type="button"
                   onClick={() => {
                     if (settings) {
-                      saveSettings({ ...settings, autoDispatch: !settings.autoDispatch });
+                      saveSettings({
+                        ...settings,
+                        knightMode: isDirectMode ? 'orchestrator' : 'direct',
+                      });
                     }
                   }}
                   title={
-                    settings?.autoDispatch
-                      ? 'Auto-Dispatch aktiv: Agents starten sofort'
-                      : 'Auto-Dispatch aus: Pläne erst bestätigen'
+                    isDirectMode
+                      ? 'Direkt-Modus aktiv (Prompt geht 1:1 an Sub-Agent) — klicken für Orchestrator'
+                      : 'Orchestrator aktiv (Knight plant & delegiert) — klicken für Direkt-Modus'
                   }
-                  className={`flex items-center gap-1 px-2 py-1 rounded-lg border text-[11px] font-mono transition ${
-                    settings?.autoDispatch
-                      ? 'bg-white/[0.1] border-white/25 text-white knight-orb-subtle'
-                      : 'bg-transparent border-transparent text-white/40 hover:text-white/75 hover:bg-white/[0.05]'
+                  className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-[11px] font-mono transition ${
+                    isDirectMode
+                      ? 'bg-white/[0.08] border-white/20 text-white'
+                      : 'bg-transparent border-transparent text-white/45 hover:text-white/80 hover:bg-white/[0.05]'
                   }`}
                 >
-                  <Zap className="w-3 h-3" />
-                  <span>Auto</span>
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      isDirectMode ? 'bg-white' : 'bg-white/30'
+                    }`}
+                  />
+                  <span>{isDirectMode ? 'Direkt' : 'Orchestrator'}</span>
                 </button>
+
+                <ModelPicker
+                  provider={
+                    isDirectMode
+                      ? settings?.defaultAgentProvider || 'claude'
+                      : settings?.knightProvider || 'claude'
+                  }
+                  model={
+                    isDirectMode
+                      ? settings?.defaultAgentModel || 'opus'
+                      : settings?.knightModel || 'opus'
+                  }
+                  reasoningEffort={
+                    isDirectMode
+                      ? settings?.defaultAgentReasoningEffort
+                      : settings?.knightReasoningEffort
+                  }
+                  onChange={handleKnightModelChange}
+                  direction="up"
+                />
+
+                {!isDirectMode && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (settings) {
+                        saveSettings({ ...settings, autoDispatch: !settings.autoDispatch });
+                      }
+                    }}
+                    title={
+                      settings?.autoDispatch
+                        ? 'Auto-Dispatch aktiv: Agents starten sofort'
+                        : 'Auto-Dispatch aus: Pläne erst bestätigen'
+                    }
+                    className={`p-1.5 rounded-lg border transition ${
+                      settings?.autoDispatch
+                        ? 'bg-white/[0.1] border-white/25 text-white knight-orb-subtle'
+                        : 'bg-transparent border-transparent text-white/35 hover:text-white/75 hover:bg-white/[0.05]'
+                    }`}
+                  >
+                    <Zap className="w-3.5 h-3.5" />
+                  </button>
+                )}
+
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setPresetsOpen((o) => !o)}
+                    title="Workflow-Presets"
+                    className={`p-1.5 rounded-lg border transition ${
+                      presetsOpen
+                        ? 'bg-white/[0.08] border-white/15 text-white'
+                        : 'bg-transparent border-transparent text-white/35 hover:text-white/75 hover:bg-white/[0.05]'
+                    }`}
+                  >
+                    <Layers className="w-3.5 h-3.5" />
+                  </button>
+
+                  {presetsOpen && (
+                    <div className="absolute left-0 bottom-full mb-2 w-72 rounded-xl bg-[#121217] border border-white/[0.12] shadow-2xl p-1.5 z-50 space-y-1">
+                      {presets.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => {
+                            setInput(preset.promptTemplate);
+                            setPresetsOpen(false);
+                            setTimeout(() => textareaRef.current?.focus(), 20);
+                          }}
+                          className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-white/[0.07] transition"
+                        >
+                          <div className="flex items-center justify-between text-[12px] text-white font-medium">
+                            <span>{preset.name}</span>
+                            {preset.reasoningEffort && (
+                              <span className="text-[10px] font-mono text-zinc-500">
+                                {preset.reasoningEffort}
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-zinc-500 truncate mt-0.5">
+                            {preset.description}
+                          </div>
+                        </button>
+                      ))}
+                      {input.trim().length > 0 && (
+                        <>
+                          <div className="my-1 border-t border-white/[0.08]" />
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const promptText = input.trim();
+                              const shortTitle = promptText.slice(0, 28);
+                              await savePreset({
+                                id: `preset-${Date.now()}`,
+                                name: shortTitle,
+                                description: 'Gespeicherter Workflow',
+                                promptTemplate: promptText,
+                                provider: settings?.knightProvider,
+                                model: settings?.knightModel,
+                                reasoningEffort: settings?.knightReasoningEffort,
+                              });
+                              setPresetsOpen(false);
+                            }}
+                            className="w-full text-left px-2.5 py-1.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] text-[11.5px] text-zinc-200 flex items-center gap-1.5 transition"
+                          >
+                            <BookmarkPlus className="w-3.5 h-3.5" />
+                            Aktuellen Prompt als Preset sichern
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
 
               <div className="flex items-center gap-1.5">
@@ -976,6 +1247,16 @@ export function KnightChat() {
           </form>
         </div>
       </div>
+
+      {diffAgent && (
+        <DiffModal
+          agentId={diffAgent.id}
+          role={diffAgent.role}
+          projectSlug={diffAgent.projectSlug}
+          rolledBack={diffAgent.rolledBack}
+          onClose={() => setDiffAgent(null)}
+        />
+      )}
     </div>
   );
 }

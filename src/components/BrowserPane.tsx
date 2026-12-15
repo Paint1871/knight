@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   AppWindow,
   ChevronDown,
   ExternalLink,
@@ -7,6 +8,7 @@ import {
   Maximize2,
   Minimize2,
   RotateCw,
+  Wrench,
   X,
 } from 'lucide-react';
 import { openExternalBrowser, openNativeWebview } from '../lib/tauri';
@@ -22,6 +24,12 @@ export function BrowserPane() {
     reloadBrowserPane,
     autoReloadBrowser,
     setAutoReloadBrowser,
+    consoleErrors,
+    addConsoleError,
+    clearConsoleErrors,
+    sendMessage,
+    setActiveTab,
+    activeProjectSlug,
   } = useKnightStore();
 
   const [addressInput, setAddressInput] = useState(browserUrl);
@@ -34,6 +42,21 @@ export function BrowserPane() {
   useEffect(() => {
     setAddressInput(browserUrl);
   }, [browserUrl]);
+
+  // Listen to runtime console/window errors forwarded from Knight preview pages
+  useEffect(() => {
+    const onMessage = (e: MessageEvent) => {
+      if (e.data && e.data.type === 'knight-console-error' && e.data.message) {
+        addConsoleError({
+          message: String(e.data.message),
+          source: e.data.source ? String(e.data.source) : undefined,
+          line: typeof e.data.line === 'number' ? e.data.line : null,
+        });
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [addConsoleError]);
 
   useEffect(() => {
     if (!dragging) return;
@@ -224,27 +247,80 @@ export function BrowserPane() {
       </div>
 
       {/* Viewport */}
-      <div className="flex-1 bg-[#09090b] relative">
+      <div className="flex-1 min-h-0 bg-[#09090b] relative flex flex-col">
         {dragging && <div className="absolute inset-0 z-20 cursor-col-resize" />}
-        {browserUrl ? (
-          <iframe
-            key={`${browserUrl}-${browserReloadKey}`}
-            src={browserUrl}
-            title="Knight In-App Browser"
-            className="w-full h-full border-0 bg-white"
-            sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
-          />
-        ) : (
-          <div className="h-full flex flex-col items-center justify-center text-center px-6">
-            <div className="w-10 h-10 rounded-full border border-white/15 flex items-center justify-center mb-3">
-              <Globe className="w-4 h-4 text-zinc-400" />
+        <div className="flex-1 min-h-0 relative">
+          {browserUrl ? (
+            <iframe
+              key={`${browserUrl}-${browserReloadKey}`}
+              src={browserUrl}
+              title="Knight In-App Browser"
+              className="w-full h-full border-0 bg-white"
+              sandbox="allow-scripts allow-same-origin allow-forms allow-popups"
+            />
+          ) : (
+            <div className="h-full flex flex-col items-center justify-center text-center px-6">
+              <div className="w-10 h-10 rounded-full border border-white/15 flex items-center justify-center mb-3">
+                <Globe className="w-4 h-4 text-zinc-400" />
+              </div>
+              <p className="text-[13px] text-zinc-300 font-medium">
+                Knight In-App-Browser
+              </p>
+              <p className="text-[12px] text-zinc-500 mt-1 max-w-xs">
+                Fertige Projekte, lokale Dev-Server oder dein Live Usage Counter erscheinen direkt hier.
+              </p>
             </div>
-            <p className="text-[13px] text-zinc-300 font-medium">
-              Knight In-App-Browser
-            </p>
-            <p className="text-[12px] text-zinc-500 mt-1 max-w-xs">
-              Fertige Projekte, lokale Server oder dein Live Usage Counter erscheinen direkt hier.
-            </p>
+          )}
+        </div>
+
+        {/* Caught Runtime Console Error Strip */}
+        {consoleErrors.length > 0 && (
+          <div className="shrink-0 border-t border-rose-500/25 bg-[#120d10] px-3 py-2 flex items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-[11px] font-mono text-rose-200 truncate">
+                  {consoleErrors[consoleErrors.length - 1].message}
+                </div>
+                <div className="text-[10px] font-mono text-rose-400/70">
+                  {consoleErrors.length} Browser-Fehler erfasst
+                  {consoleErrors[consoleErrors.length - 1].line
+                    ? ` · Zeile ${consoleErrors[consoleErrors.length - 1].line}`
+                    : ''}
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  const formatted = consoleErrors
+                    .map(
+                      (err, i) =>
+                        `${i + 1}. ${err.message}${err.source ? ` (${err.source}${err.line ? `:${err.line}` : ''})` : ''}`
+                    )
+                    .join('\n');
+                  const target = activeProjectSlug ? ` im Projekt ${activeProjectSlug}` : '';
+                  setActiveTab('command');
+                  clearConsoleErrors();
+                  sendMessage(
+                    `Im In-App-Browser${target} sind folgende Console-/Runtime-Fehler aufgetreten — bitte analysieren und direkt beheben:\n\n\`\`\`text\n${formatted}\n\`\`\``
+                  );
+                }}
+                className="flex items-center gap-1 px-2.5 py-1 rounded-md bg-white text-black text-[11px] font-medium hover:bg-zinc-200 transition"
+              >
+                <Wrench className="w-3 h-3" />
+                An Knight &amp; fixen
+              </button>
+              <button
+                type="button"
+                onClick={clearConsoleErrors}
+                title="Ausblenden"
+                className="p-1 rounded text-zinc-500 hover:text-zinc-200 transition"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         )}
       </div>

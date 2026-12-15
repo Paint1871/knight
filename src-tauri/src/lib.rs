@@ -1,4 +1,5 @@
 mod browser;
+mod checkpoint;
 mod orchestrator;
 mod providers;
 mod state;
@@ -9,9 +10,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use serde::Serialize;
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
-use crate::browser::{open_in_external_browser, open_native_webview_window, start_preview_server};
+use crate::browser::{
+    open_in_external_browser, open_native_webview_window, start_preview_server,
+    start_project_dev_server, stop_project_dev_server,
+};
+use crate::checkpoint::{compute_checkpoint_diff, rollback_checkpoint, FileDiff};
 use crate::orchestrator::{
     collect_project_files, dispatch_subagent_task, run_knight_chat, ChatAttachment,
     DispatchSubagentRequest, KnightChatResponse,
@@ -19,8 +27,8 @@ use crate::orchestrator::{
 use crate::providers::api::{encode_base64, test_provider_connection, ChatMessageInput};
 use crate::providers::cli::discover_clis;
 use crate::state::{
-    AgentRun, ApiProviderConfig, AppState, ChatSession, DiscoveredCli, KnightSettings, ProjectInfo,
-    UsageSnapshot,
+    AgentRun, ApiProviderConfig, AppState, ChatSession, DevServerInfo, DiscoveredCli,
+    KnightSettings, ProjectInfo, UsageSnapshot, WorkflowPreset,
 };
 use crate::stt::{transcribe_with_groq, SttStatus, TranscriptionResult};
 use crate::usage::{write_live_usage_dashboard, write_usage_json};
@@ -30,11 +38,13 @@ use crate::usage::{write_live_usage_dashboard, write_usage_json};
 pub struct BootstrapState {
     pub settings: KnightSettings,
     pub api_providers: Vec<ApiProviderConfig>,
+    pub presets: Vec<WorkflowPreset>,
     pub discovered_clis: Vec<DiscoveredCli>,
     pub agents: Vec<AgentRun>,
     pub usage: UsageSnapshot,
     pub projects: Vec<ProjectInfo>,
     pub sessions: Vec<ChatSession>,
+    pub dev_servers: Vec<DevServerInfo>,
     pub preview_port: u16,
     pub stt_status: SttStatus,
 }
@@ -57,6 +67,8 @@ fn scan_projects_dir(root: &str, preview_port: u16) -> Vec<ProjectInfo> {
             continue;
         }
         let has_index = path.join("index.html").exists();
+        let has_package_json = path.join("package.json").is_file();
+        let has_memory = path.join("KNIGHT.md").is_file();
         let preview_url = if has_index && preview_port > 0 {
             Some(format!("http://127.0.0.1:{preview_port}/{name}/index.html"))
         } else {
@@ -74,6 +86,8 @@ fn scan_projects_dir(root: &str, preview_port: u16) -> Vec<ProjectInfo> {
             slug: name.to_string(),
             path: path.to_string_lossy().to_string(),
             has_index_html: has_index,
+            has_package_json,
+            has_memory,
             preview_url,
             files,
             modified_at,
@@ -124,15 +138,25 @@ async fn get_bootstrap_state(state: State<'_, Arc<AppState>>) -> Result<Bootstra
     }
 
     let sessions = state.sessions.lock().await.clone();
+    let presets = state.presets.lock().await.clone();
+    let dev_servers = state
+        .dev_servers
+        .lock()
+        .await
+        .values()
+        .map(|s| s.info.clone())
+        .collect();
 
     Ok(BootstrapState {
         settings,
         api_providers,
+        presets,
         discovered_clis: clis,
         agents,
         usage,
         projects,
         sessions,
+        dev_servers,
         preview_port,
         stt_status,
     })
@@ -657,6 +681,140 @@ async fn transcribe_audio(
         .transcribe(&audio_bytes, sample_rate.unwrap_or(16000))
 }
 
+#[tauri::command]
+async fn get_agent_diff(
+    state: State<'_, Arc<AppState>>,
+    agent_id: String,
+) -> Result<Vec<FileDiff>, String> {
+    let root = state.settings.lock().await.projects_root.clone();
+    compute_checkpoint_diff(Path::new(&root), &agent_id)
+}
+
+#[tauri::command]
+async fn rollback_agent_checkpoint(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    agent_id: String,
+) -> Result<String, String> {
+    let root = state.settings.lock().await.projects_root.clone();
+    let msg = rollback_checkpoint(Path::new(&root), &agent_id)?;
+    let updated = {
+        let mut agents = state.agents.lock().await;
+        if let Some(a) = agents.iter_mut().find(|x| x.id == agent_id) {
+            a.rolled_back = true;
+            a.logs.push(format!("[knight] {msg}"));
+            Some(a.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(a) = updated {
+        let _ = app.emit("knight://agent-status", &a);
+    }
+    Ok(msg)
+}
+
+#[tauri::command]
+async fn start_dev_server(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    project_slug: String,
+) -> Result<DevServerInfo, String> {
+    start_project_dev_server(app, state.inner().clone(), project_slug).await
+}
+
+#[tauri::command]
+async fn stop_dev_server(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    project_slug: String,
+) -> Result<(), String> {
+    stop_project_dev_server(app, state.inner().clone(), project_slug).await
+}
+
+#[tauri::command]
+async fn list_dev_servers(state: State<'_, Arc<AppState>>) -> Result<Vec<DevServerInfo>, String> {
+    Ok(state
+        .dev_servers
+        .lock()
+        .await
+        .values()
+        .map(|s| s.info.clone())
+        .collect())
+}
+
+#[tauri::command]
+async fn read_project_memory(
+    state: State<'_, Arc<AppState>>,
+    project_slug: String,
+) -> Result<String, String> {
+    let root = state.settings.lock().await.projects_root.clone();
+    let project_dir = PathBuf::from(&root).join(&project_slug);
+    let canonical_root = fs::canonicalize(&root).map_err(|e| format!("Invalid root: {e}"))?;
+    let canonical_proj = fs::canonicalize(&project_dir)
+        .map_err(|_| format!("Project '{project_slug}' not found"))?;
+    if !canonical_proj.starts_with(&canonical_root) {
+        return Err("Access denied".to_string());
+    }
+    let mem_path = canonical_proj.join("KNIGHT.md");
+    Ok(fs::read_to_string(mem_path).unwrap_or_default())
+}
+
+#[tauri::command]
+async fn write_project_memory(
+    state: State<'_, Arc<AppState>>,
+    project_slug: String,
+    content: String,
+) -> Result<(), String> {
+    let root = state.settings.lock().await.projects_root.clone();
+    let project_dir = PathBuf::from(&root).join(&project_slug);
+    let canonical_root = fs::canonicalize(&root).map_err(|e| format!("Invalid root: {e}"))?;
+    let canonical_proj = fs::canonicalize(&project_dir)
+        .map_err(|_| format!("Project '{project_slug}' not found"))?;
+    if !canonical_proj.starts_with(&canonical_root) {
+        return Err("Access denied".to_string());
+    }
+    let mem_path = canonical_proj.join("KNIGHT.md");
+    if content.trim().is_empty() {
+        let _ = fs::remove_file(mem_path);
+    } else {
+        fs::write(&mem_path, content).map_err(|e| format!("Failed writing KNIGHT.md: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn save_workflow_preset(
+    state: State<'_, Arc<AppState>>,
+    preset: WorkflowPreset,
+) -> Result<Vec<WorkflowPreset>, String> {
+    let updated = {
+        let mut presets = state.presets.lock().await;
+        if let Some(existing) = presets.iter_mut().find(|p| p.id == preset.id) {
+            *existing = preset;
+        } else {
+            presets.push(preset);
+        }
+        presets.clone()
+    };
+    state.persist_config().await?;
+    Ok(updated)
+}
+
+#[tauri::command]
+async fn delete_workflow_preset(
+    state: State<'_, Arc<AppState>>,
+    preset_id: String,
+) -> Result<Vec<WorkflowPreset>, String> {
+    let updated = {
+        let mut presets = state.presets.lock().await;
+        presets.retain(|p| p.id != preset_id);
+        presets.clone()
+    };
+    state.persist_config().await?;
+    Ok(updated)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app_state = Arc::new(AppState::new());
@@ -664,6 +822,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(app_state.clone())
         .setup(move |app| {
             let state_ref = app.state::<Arc<AppState>>().inner().clone();
@@ -673,6 +832,86 @@ pub fn run() {
                     *p = port;
                 }
             });
+
+            // System Tray with Quick Open / New Chat / Quit
+            if let Ok(open_item) = MenuItemBuilder::with_id("open", "Knight öffnen (⌥⇧K)").build(app) {
+                if let (Ok(new_item), Ok(quit_item)) = (
+                    MenuItemBuilder::with_id("new_chat", "Neuer Chat").build(app),
+                    MenuItemBuilder::with_id("quit", "Beenden").build(app),
+                ) {
+                    if let Ok(menu) = MenuBuilder::new(app)
+                        .item(&open_item)
+                        .item(&new_item)
+                        .separator()
+                        .item(&quit_item)
+                        .build()
+                    {
+                        let mut tray_builder = TrayIconBuilder::new()
+                            .menu(&menu)
+                            .show_menu_on_left_click(false)
+                            .on_menu_event(|app, event| match event.id().as_ref() {
+                                "open" => {
+                                    if let Some(win) = app.get_webview_window("main") {
+                                        let _ = win.show();
+                                        let _ = win.unminimize();
+                                        let _ = win.set_focus();
+                                        let _ = app.emit("knight://quick-focus", ());
+                                    }
+                                }
+                                "new_chat" => {
+                                    if let Some(win) = app.get_webview_window("main") {
+                                        let _ = win.show();
+                                        let _ = win.unminimize();
+                                        let _ = win.set_focus();
+                                        let _ = app.emit("knight://new-session", ());
+                                    }
+                                }
+                                "quit" => app.exit(0),
+                                _ => {}
+                            })
+                            .on_tray_icon_event(|tray, event| {
+                                if let TrayIconEvent::Click {
+                                    button: MouseButton::Left,
+                                    button_state: MouseButtonState::Up,
+                                    ..
+                                } = event
+                                {
+                                    let app = tray.app_handle();
+                                    if let Some(win) = app.get_webview_window("main") {
+                                        let _ = win.show();
+                                        let _ = win.unminimize();
+                                        let _ = win.set_focus();
+                                        let _ = app.emit("knight://quick-focus", ());
+                                    }
+                                }
+                            });
+                        if let Some(icon) = app.default_window_icon().cloned() {
+                            tray_builder = tray_builder.icon(icon);
+                        }
+                        let _ = tray_builder.build(app);
+                    }
+                }
+            }
+
+            // Global Raycast-style hotkey: Option+Shift+K (Alt+Shift+K)
+            let shortcut = Shortcut::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::KeyK);
+            let _ = app.global_shortcut().on_shortcut(shortcut, |app, _sc, event| {
+                if event.state() == ShortcutState::Pressed {
+                    if let Some(win) = app.get_webview_window("main") {
+                        let visible = win.is_visible().unwrap_or(true);
+                        let focused = win.is_focused().unwrap_or(false);
+                        if visible && focused {
+                            let _ = win.hide();
+                        } else {
+                            let _ = win.show();
+                            let _ = win.unminimize();
+                            let _ = win.set_focus();
+                            let _ = app.emit("knight://quick-focus", ());
+                        }
+                    }
+                }
+            });
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -688,6 +927,15 @@ pub fn run() {
             dispatch_subagent,
             cancel_subagent,
             list_agents,
+            get_agent_diff,
+            rollback_agent_checkpoint,
+            start_dev_server,
+            stop_dev_server,
+            list_dev_servers,
+            read_project_memory,
+            write_project_memory,
+            save_workflow_preset,
+            delete_workflow_preset,
             get_usage_snapshot,
             delete_usage_entry,
             clear_usage,
@@ -710,7 +958,8 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browser::resolve_safe_path;
+    use crate::browser::{detect_dev_command, inject_console_error_hook, resolve_safe_path};
+    use crate::checkpoint::{create_checkpoint, compute_checkpoint_diff, rollback_checkpoint};
     use crate::orchestrator::{
         materialize_api_files, parse_knight_exec, parse_knight_plan, parse_review_response,
         sanitize_slug,
@@ -818,6 +1067,12 @@ mod tests {
         let delta1 = r#"{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Hallo! "}}"#;
         let ev1 = parse_cli_json_line("agy", delta1, &mut acc).unwrap();
         assert_eq!(ev1.activity.as_deref(), Some("Responding..."));
+        assert_eq!(ev1.text_delta.as_deref(), Some("Hallo! "));
+
+        let step_delta = r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"Hi "}}"#;
+        let mut step_acc = CliStreamAccumulator::default();
+        let ev_step = parse_cli_json_line("step", step_delta, &mut step_acc).unwrap();
+        assert_eq!(ev_step.text_delta.as_deref(), Some("Hi "));
 
         let delta2 = r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"Alles gut!","usage":{"input_tokens":13715,"output_tokens":37,"cache_read_tokens":5000}}}"#;
         let ev2 = parse_cli_json_line("agy", delta2, &mut acc).unwrap();
@@ -968,5 +1223,66 @@ mod tests {
         assert_eq!(items[2].size_bytes, Some(5));
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn test_checkpoint_diff_and_rollback() {
+        let root = std::env::temp_dir().join(format!("knight_cp_{}", uuid::Uuid::new_v4()));
+        let proj = root.join("demo-app");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("app.js"), "const a = 1;\nconst b = 2;\n").unwrap();
+        fs::write(proj.join("remove-me.txt"), "bye").unwrap();
+
+        create_checkpoint(&root, "agent-1", &proj).unwrap();
+
+        // Simulate sub-agent edits
+        fs::write(proj.join("app.js"), "const a = 1;\nconst b = 42;\nconst c = 3;\n").unwrap();
+        fs::write(proj.join("added.txt"), "new file").unwrap();
+        fs::remove_file(proj.join("remove-me.txt")).unwrap();
+
+        let diffs = compute_checkpoint_diff(&root, "agent-1").unwrap();
+        assert_eq!(diffs.len(), 3);
+        assert_eq!(diffs[0].path, "added.txt");
+        assert_eq!(diffs[0].status, "added");
+        assert_eq!(diffs[1].path, "app.js");
+        assert_eq!(diffs[1].status, "modified");
+        assert_eq!(diffs[2].path, "remove-me.txt");
+        assert_eq!(diffs[2].status, "deleted");
+
+        rollback_checkpoint(&root, "agent-1").unwrap();
+        assert_eq!(
+            fs::read_to_string(proj.join("app.js")).unwrap(),
+            "const a = 1;\nconst b = 2;\n"
+        );
+        assert_eq!(fs::read_to_string(proj.join("remove-me.txt")).unwrap(), "bye");
+        assert!(!proj.join("added.txt").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_inject_console_error_hook_and_dev_script_detection() {
+        let html = b"<html><head><title>Test</title></head><body><h1>Hi</h1></body></html>";
+        let injected = String::from_utf8(inject_console_error_hook(html)).unwrap();
+        assert!(injected.contains("knight-console-error"));
+        assert!(injected.contains("</head>"));
+
+        let temp_proj = std::env::temp_dir().join(format!("knight_dev_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_proj).unwrap();
+        fs::write(
+            temp_proj.join("package.json"),
+            r#"{"name":"app","scripts":{"dev":"vite","build":"vite build"}}"#,
+        )
+        .unwrap();
+        let (runner, args) = detect_dev_command(&temp_proj).unwrap();
+        assert_eq!(runner, "npm");
+        assert_eq!(args, vec!["run", "dev"]);
+
+        fs::write(temp_proj.join("pnpm-lock.yaml"), "").unwrap();
+        let (runner2, args2) = detect_dev_command(&temp_proj).unwrap();
+        assert_eq!(runner2, "pnpm");
+        assert_eq!(args2, vec!["dev"]);
+
+        let _ = fs::remove_dir_all(&temp_proj);
     }
 }

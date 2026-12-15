@@ -437,6 +437,7 @@ pub fn build_cli_args(
 pub struct CliStreamEvent {
     pub log_line: Option<String>,
     pub activity: Option<String>,
+    pub text_delta: Option<String>,
     pub input_tokens_total: u64,
     pub cached_tokens_total: u64,
     pub output_tokens_total: u64,
@@ -521,6 +522,7 @@ pub fn parse_cli_json_line(
                         }
                     }
 
+                    let mut text_delta: Option<String> = None;
                     let step_type = su["step_type"].as_str().unwrap_or("");
                     if step_type == "agent_response" {
                         if let Some(delta) = su["text_delta"].as_str() {
@@ -530,6 +532,7 @@ pub fn parse_cli_json_line(
                                 } else {
                                     acc.text_chunks[0].push_str(delta);
                                 }
+                                text_delta = Some(delta.to_string());
                                 activity = Some("Responding...".to_string());
                                 changed = true;
                             }
@@ -543,6 +546,7 @@ pub fn parse_cli_json_line(
                         return Some(CliStreamEvent {
                             log_line: None,
                             activity,
+                            text_delta,
                             input_tokens_total: acc.input_tokens,
                             cached_tokens_total: acc.cached_tokens,
                             output_tokens_total: acc.output_tokens,
@@ -578,6 +582,7 @@ pub fn parse_cli_json_line(
                     return Some(CliStreamEvent {
                         log_line: None,
                         activity: Some("Finalizing...".to_string()),
+                        text_delta: None,
                         input_tokens_total: acc.input_tokens,
                         cached_tokens_total: acc.cached_tokens,
                         output_tokens_total: acc.output_tokens,
@@ -588,12 +593,17 @@ pub fn parse_cli_json_line(
         }
 
         // 1. StepFun CLI (`step --mode json`)
-        if cli_id == "step" || ev_type == "message_end" || ev_type == "tool_execution_start" {
+        if cli_id == "step"
+            || ev_type == "message_end"
+            || ev_type == "message_update"
+            || ev_type == "tool_execution_start"
+        {
             match ev_type {
                 "turn_start" => {
                     return Some(CliStreamEvent {
                         log_line: None,
                         activity: Some("Thinking...".to_string()),
+                        text_delta: None,
                         input_tokens_total: acc.input_tokens,
                         cached_tokens_total: acc.cached_tokens,
                         output_tokens_total: acc.output_tokens,
@@ -608,10 +618,28 @@ pub fn parse_cli_json_line(
                     return Some(CliStreamEvent {
                         log_line: Some(format!("[step] {act}")),
                         activity: Some(act),
+                        text_delta: None,
                         input_tokens_total: acc.input_tokens,
                         cached_tokens_total: acc.cached_tokens,
                         output_tokens_total: acc.output_tokens,
                     });
+                }
+                "message_update" => {
+                    if val["assistantMessageEvent"]["type"].as_str() == Some("text_delta") {
+                        if let Some(delta) = val["assistantMessageEvent"]["delta"].as_str() {
+                            if !delta.is_empty() {
+                                return Some(CliStreamEvent {
+                                    log_line: None,
+                                    activity: Some("Responding...".to_string()),
+                                    text_delta: Some(delta.to_string()),
+                                    input_tokens_total: acc.input_tokens,
+                                    cached_tokens_total: acc.cached_tokens,
+                                    output_tokens_total: acc.output_tokens,
+                                });
+                            }
+                        }
+                    }
+                    return None;
                 }
                 "message_end" => {
                     if val["message"]["role"].as_str() == Some("assistant") {
@@ -661,6 +689,7 @@ pub fn parse_cli_json_line(
                                 Some(log_lines.join("\n"))
                             },
                             activity,
+                            text_delta: None,
                             input_tokens_total: acc.input_tokens,
                             cached_tokens_total: acc.cached_tokens,
                             output_tokens_total: acc.output_tokens,
@@ -697,6 +726,7 @@ pub fn parse_cli_json_line(
                     acc.output_tokens += out_t;
                 }
             }
+            let mut emitted_text: Option<String> = None;
             if let Some(content) = val["message"]["content"].as_array() {
                 for block in content {
                     match block["type"].as_str().unwrap_or("") {
@@ -705,6 +735,7 @@ pub fn parse_cli_json_line(
                                 if !t.trim().is_empty() {
                                     acc.text_chunks.push(t.to_string());
                                     log_lines.push(t.chars().take(160).collect());
+                                    emitted_text = Some(t.to_string());
                                 }
                             }
                         }
@@ -725,6 +756,7 @@ pub fn parse_cli_json_line(
                     Some(log_lines.join("\n"))
                 },
                 activity,
+                text_delta: emitted_text,
                 input_tokens_total: acc.input_tokens,
                 cached_tokens_total: acc.cached_tokens,
                 output_tokens_total: acc.output_tokens,
@@ -757,6 +789,7 @@ pub fn parse_cli_json_line(
             return Some(CliStreamEvent {
                 log_line: None,
                 activity: Some("Finalizing...".to_string()),
+                text_delta: None,
                 input_tokens_total: acc.input_tokens,
                 cached_tokens_total: acc.cached_tokens,
                 output_tokens_total: acc.output_tokens,
@@ -772,6 +805,7 @@ pub fn parse_cli_json_line(
                     return Some(CliStreamEvent {
                         log_line: Some(t.chars().take(160).collect()),
                         activity: Some("Writing response...".to_string()),
+                        text_delta: Some(t.to_string()),
                         input_tokens_total: acc.input_tokens,
                         cached_tokens_total: acc.cached_tokens,
                         output_tokens_total: acc.output_tokens,
@@ -783,6 +817,7 @@ pub fn parse_cli_json_line(
                 return Some(CliStreamEvent {
                     log_line: Some(format!("[codex] {act}")),
                     activity: Some(act),
+                    text_delta: None,
                     input_tokens_total: acc.input_tokens,
                     cached_tokens_total: acc.cached_tokens,
                     output_tokens_total: acc.output_tokens,
@@ -802,6 +837,7 @@ pub fn parse_cli_json_line(
             return Some(CliStreamEvent {
                 log_line: None,
                 activity: None,
+                text_delta: None,
                 input_tokens_total: acc.input_tokens,
                 cached_tokens_total: acc.cached_tokens,
                 output_tokens_total: acc.output_tokens,
@@ -816,6 +852,7 @@ pub fn parse_cli_json_line(
     Some(CliStreamEvent {
         log_line: Some(line.to_string()),
         activity: None,
+        text_delta: None,
         input_tokens_total: acc.input_tokens,
         cached_tokens_total: acc.cached_tokens,
         output_tokens_total: acc.output_tokens,

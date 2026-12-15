@@ -9,7 +9,10 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
-use crate::providers::api::{complete_chat, encode_base64, ChatMessageInput, ImagePayload};
+use crate::checkpoint::create_checkpoint;
+use crate::providers::api::{
+    complete_chat, complete_chat_streaming, encode_base64, ChatMessageInput, ImagePayload,
+};
 use crate::providers::cli::{build_augmented_path, run_cli_streaming, CliStreamEvent};
 use crate::state::{
     AgentRun, AgentStatus, ApiProviderConfig, AppState, DiscoveredCli, UsageEntry,
@@ -82,6 +85,8 @@ pub struct DispatchSubagentRequest {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub working_dir: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<ChatAttachment>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,6 +112,35 @@ struct AgentCompletedEvent {
     agent: AgentRun,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct KnightStreamEvent {
+    kind: String, // "status" | "delta" | "reset"
+    text: String,
+}
+
+fn emit_knight_stream(app: Option<&AppHandle>, kind: &str, text: &str) {
+    if let Some(a) = app {
+        let _ = a.emit(
+            "knight://chat-stream",
+            KnightStreamEvent {
+                kind: kind.to_string(),
+                text: text.to_string(),
+            },
+        );
+    }
+}
+
+pub fn read_project_memory_text(project_dir: &Path) -> Option<String> {
+    let mem_path = project_dir.join("KNIGHT.md");
+    let raw = fs::read_to_string(mem_path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(4000).collect())
+}
+
 pub fn sanitize_slug(raw: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
@@ -128,6 +162,65 @@ pub fn sanitize_slug(raw: &str) -> String {
     }
 }
 
+struct StreamBuffer {
+    acc: String,
+    emitted_len: usize,
+    suppressed: bool,
+    app: Option<AppHandle>,
+}
+
+impl StreamBuffer {
+    fn new(app: Option<&AppHandle>) -> Self {
+        Self {
+            acc: String::new(),
+            emitted_len: 0,
+            suppressed: false,
+            app: app.cloned(),
+        }
+    }
+
+    fn push(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        self.acc.push_str(delta);
+        if self.suppressed || self.app.is_none() {
+            return;
+        }
+        if let Some(idx) = self.acc.find("```knight-") {
+            if idx > self.emitted_len {
+                emit_knight_stream(self.app.as_ref(), "delta", &self.acc[self.emitted_len..idx]);
+            }
+            self.emitted_len = idx;
+            self.suppressed = true;
+            return;
+        }
+        let target = self.acc.len().saturating_sub(14);
+        let safe_end = (0..=target)
+            .rev()
+            .find(|&i| self.acc.is_char_boundary(i))
+            .unwrap_or(0);
+        if safe_end > self.emitted_len {
+            emit_knight_stream(
+                self.app.as_ref(),
+                "delta",
+                &self.acc[self.emitted_len..safe_end],
+            );
+            self.emitted_len = safe_end;
+        }
+    }
+
+    fn finish(self) {
+        if self.suppressed || self.app.is_none() {
+            return;
+        }
+        let end = self.acc.find("```knight-").unwrap_or(self.acc.len());
+        if end > self.emitted_len {
+            emit_knight_stream(self.app.as_ref(), "delta", &self.acc[self.emitted_len..end]);
+        }
+    }
+}
+
 async fn invoke_knight_model(
     provider_id: &str,
     model_id: &str,
@@ -138,17 +231,33 @@ async fn invoke_knight_model(
     clis: &[DiscoveredCli],
     work_dir: &Path,
     allow_direct_tools: bool,
+    stream_app: Option<&AppHandle>,
 ) -> Result<(String, u64, u64, u64), String> {
     if let Some(api_cfg) = api_providers.iter().find(|p| p.id == provider_id) {
-        let res = complete_chat(
-            api_cfg,
-            model_id,
-            Some(system_prompt),
-            messages,
-            reasoning_effort,
-        )
-        .await?;
-        Ok((res.text, res.input_tokens, res.cached_tokens, res.output_tokens))
+        if stream_app.is_some() {
+            let mut sbuf = StreamBuffer::new(stream_app);
+            let res = complete_chat_streaming(
+                api_cfg,
+                model_id,
+                Some(system_prompt),
+                messages,
+                reasoning_effort,
+                |delta| sbuf.push(delta),
+            )
+            .await?;
+            sbuf.finish();
+            Ok((res.text, res.input_tokens, res.cached_tokens, res.output_tokens))
+        } else {
+            let res = complete_chat(
+                api_cfg,
+                model_id,
+                Some(system_prompt),
+                messages,
+                reasoning_effort,
+            )
+            .await?;
+            Ok((res.text, res.input_tokens, res.cached_tokens, res.output_tokens))
+        }
     } else if clis.iter().any(|c| c.id == provider_id && c.available) {
         let transcript = messages
             .iter()
@@ -158,6 +267,7 @@ async fn invoke_knight_model(
         let full_prompt = format!("{system_prompt}\n\nConversation:\n{transcript}");
         let _ = fs::create_dir_all(work_dir);
         let (_tx, rx) = oneshot::channel();
+        let mut sbuf = StreamBuffer::new(stream_app);
         let out = run_cli_streaming(
             provider_id,
             &full_prompt,
@@ -166,9 +276,16 @@ async fn invoke_knight_model(
             work_dir,
             allow_direct_tools,
             rx,
-            |_| {},
+            |ev| {
+                if let Some(ref d) = ev.text_delta {
+                    sbuf.push(d);
+                } else if let Some(ref act) = ev.activity {
+                    emit_knight_stream(stream_app, "status", act);
+                }
+            },
         )
         .await?;
+        sbuf.finish();
         Ok((out.text, out.input_tokens, out.cached_tokens, out.output_tokens))
     } else {
         Err(format!(
@@ -300,6 +417,22 @@ Rules:
         settings.default_agent_model,
     );
 
+    let knight_work_dir = if clean_active_project.is_some() {
+        resolve_safe_exec_dir(&settings.projects_root, clean_active_project.as_deref())
+    } else if let Some(folder_att) = attachments
+        .iter()
+        .find(|a| a.kind == "folder" && Path::new(&a.path).is_dir())
+    {
+        PathBuf::from(&folder_att.path)
+    } else {
+        resolve_safe_exec_dir(&settings.projects_root, None)
+    };
+
+    let memory_section = read_project_memory_text(&knight_work_dir)
+        .map(|m| format!("\n\n[PROJECT MEMORY (KNIGHT.md) in `{}`]\n{}", knight_work_dir.display(), m))
+        .unwrap_or_default();
+    let full_system_prompt = format!("{system_prompt}{memory_section}");
+
     let (attached_context, attached_images) = build_attachment_payloads(&attachments);
     let effective_user_content = if attached_context.is_empty() {
         user_message.clone()
@@ -314,32 +447,26 @@ Rules:
         images: attached_images,
     });
 
-    let knight_work_dir = if clean_active_project.is_some() {
-        resolve_safe_exec_dir(&settings.projects_root, clean_active_project.as_deref())
-    } else if let Some(folder_att) = attachments
-        .iter()
-        .find(|a| a.kind == "folder" && Path::new(&a.path).is_dir())
-    {
-        PathBuf::from(&folder_att.path)
-    } else {
-        resolve_safe_exec_dir(&settings.projects_root, None)
-    };
+    emit_knight_stream(Some(app), "status", "Knight denkt nach...");
     let (mut raw_text, mut input_tokens, mut cached_tokens, mut output_tokens) = invoke_knight_model(
         &provider_id,
         &model_id,
         reasoning_effort.as_deref(),
-        &system_prompt,
+        &full_system_prompt,
         &messages,
         &api_providers,
         &clis,
         &knight_work_dir,
         settings.auto_approve_cli_edits,
+        Some(app),
     )
     .await?;
 
     let (text_after_exec_strip, exec_opt) = parse_knight_exec(&raw_text);
     if let Some(exec_block) = exec_opt {
         if !exec_block.commands.is_empty() {
+            emit_knight_stream(Some(app), "reset", "");
+            emit_knight_stream(Some(app), "status", "Führt Befehle direkt aus...");
             let target_slug = exec_block
                 .project_slug
                 .as_deref()
@@ -369,6 +496,7 @@ Rules:
                 images: Vec::new(),
             });
 
+            emit_knight_stream(Some(app), "status", "Formuliert Antwort...");
             if let Ok((followup_text, in2, cache2, out2)) = invoke_knight_model(
                 &provider_id,
                 &model_id,
@@ -379,6 +507,7 @@ Rules:
                 &clis,
                 &exec_dir,
                 false,
+                Some(app),
             )
             .await
             {
@@ -615,6 +744,23 @@ pub async fn dispatch_subagent_task(
     let agent_id = Uuid::new_v4().to_string();
     let started_at = Utc::now();
 
+    let checkpoint_id = if create_checkpoint(Path::new(&settings.projects_root), &agent_id, &project_dir).is_ok() {
+        Some(agent_id.clone())
+    } else {
+        None
+    };
+
+    let (attached_ctx, attached_images) = build_attachment_payloads(&req.attachments);
+    let base_with_mem = match read_project_memory_text(&project_dir) {
+        Some(mem) => format!("[PROJECT MEMORY (KNIGHT.md)]\n{mem}\n\n[TASK]\n{}", req.prompt),
+        None => req.prompt.clone(),
+    };
+    let subagent_prompt = if attached_ctx.is_empty() {
+        base_with_mem
+    } else {
+        format!("{base_with_mem}\n\n{attached_ctx}")
+    };
+
     let agent = AgentRun {
         id: agent_id.clone(),
         role: req.role.clone(),
@@ -645,6 +791,8 @@ pub async fn dispatch_subagent_task(
         output_tokens: 0,
         estimated_cost_usd: 0.0,
         suggest_browser: false,
+        checkpoint_id,
+        rolled_back: false,
     };
 
     {
@@ -714,8 +862,8 @@ IMPORTANT RUNTIME RULE:
             );
             let msgs = vec![ChatMessageInput {
                 role: "user".to_string(),
-                content: req.prompt.clone(),
-                images: Vec::new(),
+                content: subagent_prompt.clone(),
+                images: attached_images,
             }];
             {
                 let mut agents = state.agents.lock().await;
@@ -853,7 +1001,7 @@ IMPORTANT RUNTIME RULE:
 
             let cli_res = run_cli_streaming(
                 &req.provider,
-                &req.prompt,
+                &subagent_prompt,
                 Some(&req.model),
                 req.reasoning_effort.as_deref(),
                 &project_dir,
@@ -1420,6 +1568,7 @@ async fn generate_knight_review(
         &clis,
         &review_dir,
         false,
+        None,
     )
     .await
     {

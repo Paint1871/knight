@@ -12,6 +12,81 @@ fn default_true() -> bool {
     true
 }
 
+fn default_knight_mode() -> String {
+    "orchestrator".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkflowPreset {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub prompt_template: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+pub fn default_workflow_presets() -> Vec<WorkflowPreset> {
+    vec![
+        WorkflowPreset {
+            id: "3d-game".to_string(),
+            name: "3D Web Game".to_string(),
+            description: "Interaktives Three.js / Canvas-Game mit Sound & HUD".to_string(),
+            prompt_template: "Baue ein eigenständiges, flüssiges 3D-Browser-Game in HTML/JS mit prozeduralen Assets, Sound-Effekten, Tastatur- & Touch-Steuerung sowie sauberem HUD.".to_string(),
+            provider: None,
+            model: None,
+            reasoning_effort: Some("high".to_string()),
+        },
+        WorkflowPreset {
+            id: "landing-page".to_string(),
+            name: "Landing Page".to_string(),
+            description: "Minimalistische Marketing-Seite im Linear/Raycast-Stil".to_string(),
+            prompt_template: "Erstelle eine hochpolierte, responsive Landing Page mit modernem Dark-Design, feinen Mikro-Animationen und sauberem Layout ohne externe Build-Abhängigkeiten.".to_string(),
+            provider: None,
+            model: None,
+            reasoning_effort: Some("medium".to_string()),
+        },
+        WorkflowPreset {
+            id: "security-audit".to_string(),
+            name: "Code & Security Audit".to_string(),
+            description: "Prüft Bugs, Edge-Cases, Security & führt Tests aus".to_string(),
+            prompt_template: "Führe ein gründliches Code-, Stabilitäts- und Security-Audit im aktiven Projekt durch, behebe gefundene Bugs direkt und führe abschließend die Tests aus.".to_string(),
+            provider: None,
+            model: None,
+            reasoning_effort: Some("xhigh".to_string()),
+        },
+        WorkflowPreset {
+            id: "github-release".to_string(),
+            name: "GitHub Commit & Push".to_string(),
+            description: "Initialisiert/prüft Git, erstellt sauberen Commit & pusht".to_string(),
+            prompt_template: "Prüfe den Git-Status im aktiven Projekt, erstelle eine sinnvolle .gitignore falls nötig, committe alle Änderungen mit einer klaren Nachricht und pushe auf GitHub.".to_string(),
+            provider: None,
+            model: None,
+            reasoning_effort: Some("low".to_string()),
+        },
+    ]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DevServerInfo {
+    pub project_slug: String,
+    pub url: Option<String>,
+    pub command: String,
+    pub running: bool,
+    pub logs: Vec<String>,
+}
+
+pub struct RunningDevServer {
+    pub info: DevServerInfo,
+    pub kill_tx: Option<oneshot::Sender<()>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KnightSettings {
@@ -30,6 +105,8 @@ pub struct KnightSettings {
     #[serde(default = "default_true")]
     pub notifications_enabled: bool,
     pub stt_provider: String,
+    #[serde(default = "default_knight_mode")]
+    pub knight_mode: String,
 }
 
 impl Default for KnightSettings {
@@ -48,6 +125,7 @@ impl Default for KnightSettings {
             auto_dispatch: false,
             notifications_enabled: true,
             stt_provider: "stub".to_string(),
+            knight_mode: "orchestrator".to_string(),
         }
     }
 }
@@ -218,6 +296,10 @@ pub struct AgentRun {
     pub estimated_cost_usd: f64,
     #[serde(default)]
     pub suggest_browser: bool,
+    #[serde(default)]
+    pub checkpoint_id: Option<String>,
+    #[serde(default)]
+    pub rolled_back: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,6 +348,10 @@ pub struct ProjectInfo {
     pub slug: String,
     pub path: String,
     pub has_index_html: bool,
+    #[serde(default)]
+    pub has_package_json: bool,
+    #[serde(default)]
+    pub has_memory: bool,
     pub preview_url: Option<String>,
     #[serde(default)]
     pub files: Vec<String>,
@@ -289,15 +375,19 @@ pub struct ChatSession {
 struct PersistedConfig {
     settings: KnightSettings,
     api_providers: Vec<ApiProviderConfig>,
+    #[serde(default = "default_workflow_presets")]
+    presets: Vec<WorkflowPreset>,
 }
 
 pub struct AppState {
     pub settings: Mutex<KnightSettings>,
     pub api_providers: Mutex<Vec<ApiProviderConfig>>,
+    pub presets: Mutex<Vec<WorkflowPreset>>,
     pub discovered_clis: Mutex<Vec<DiscoveredCli>>,
     pub agents: Mutex<Vec<AgentRun>>,
     pub usage_entries: Mutex<Vec<UsageEntry>>,
     pub sessions: Mutex<Vec<ChatSession>>,
+    pub dev_servers: Mutex<HashMap<String, RunningDevServer>>,
     pub cancel_handles: Mutex<HashMap<String, oneshot::Sender<()>>>,
     pub preview_port: Mutex<u16>,
     pub stt: Arc<Mutex<SttManager>>,
@@ -307,6 +397,7 @@ impl AppState {
     pub fn new() -> Self {
         let mut settings = KnightSettings::default();
         let mut api_providers = default_api_providers();
+        let mut presets = default_workflow_presets();
 
         let root_path = PathBuf::from(&settings.projects_root);
         let knight_dir = root_path.join("_knight");
@@ -316,6 +407,9 @@ impl AppState {
         if let Ok(raw) = fs::read_to_string(&config_path) {
             if let Ok(persisted) = serde_json::from_str::<PersistedConfig>(&raw) {
                 settings = persisted.settings;
+                if !persisted.presets.is_empty() {
+                    presets = persisted.presets;
+                }
                 if !persisted.api_providers.is_empty() {
                     let defaults = api_providers;
                     api_providers = persisted.api_providers;
@@ -373,10 +467,12 @@ impl AppState {
         Self {
             settings: Mutex::new(settings),
             api_providers: Mutex::new(api_providers),
+            presets: Mutex::new(presets),
             discovered_clis: Mutex::new(Vec::new()),
             agents: Mutex::new(Vec::new()),
             usage_entries: Mutex::new(usage_entries),
             sessions: Mutex::new(sessions),
+            dev_servers: Mutex::new(HashMap::new()),
             cancel_handles: Mutex::new(HashMap::new()),
             preview_port: Mutex::new(0),
             stt: Arc::new(Mutex::new(SttManager::new(&stt_provider))),
@@ -399,12 +495,14 @@ impl AppState {
     pub async fn persist_config(&self) -> Result<(), String> {
         let settings = self.settings.lock().await.clone();
         let api_providers = self.api_providers.lock().await.clone();
+        let presets = self.presets.lock().await.clone();
         let knight_dir = PathBuf::from(&settings.projects_root).join("_knight");
         fs::create_dir_all(&knight_dir).map_err(|e| format!("Failed creating _knight dir: {e}"))?;
         let config_path = knight_dir.join("config.json");
         let payload = PersistedConfig {
             settings,
             api_providers,
+            presets,
         };
         let serialized = serde_json::to_string_pretty(&payload)
             .map_err(|e| format!("Failed serializing config: {e}"))?;

@@ -7,6 +7,8 @@ import type {
   ChatAttachment,
   ChatMessage,
   ChatSession,
+  ConsoleErrorEntry,
+  DevServerInfo,
   DiscoveredCli,
   KnightSettings,
   NavTab,
@@ -14,6 +16,7 @@ import type {
   ProposedSubtask,
   SttStatus,
   UsageSnapshot,
+  WorkflowPreset,
 } from '../types/knight';
 
 interface KnightStore {
@@ -21,6 +24,7 @@ interface KnightStore {
   activeTab: NavTab;
   settings: KnightSettings | null;
   apiProviders: ApiProviderConfig[];
+  presets: WorkflowPreset[];
   discoveredClis: DiscoveredCli[];
   agents: AgentRun[];
   selectedAgentId: string | null;
@@ -28,21 +32,26 @@ interface KnightStore {
   usage: UsageSnapshot | null;
   sttStatus: SttStatus | null;
   previewPort: number;
+  devServers: DevServerInfo[];
 
   // Browser pane
   browserOpen: boolean;
   browserUrl: string;
   browserReloadKey: number;
   autoReloadBrowser: boolean;
+  consoleErrors: ConsoleErrorEntry[];
 
   // Command palette & sessions
   commandPaletteOpen: boolean;
+  focusComposerTick: number;
   sessions: ChatSession[];
   activeSessionId: string;
 
   // Chat & delegation state (persisted across tab switches)
   messages: ChatMessage[];
   chatLoading: boolean;
+  streamingReply: string;
+  streamingStatus: string | null;
   nowTick: number;
   activeProjectSlug: string | null;
   hiddenAgentIds: Record<string, boolean>;
@@ -74,7 +83,18 @@ interface KnightStore {
   togglePlanCollapsed: (msgId: string) => void;
   dispatchTask: (task: ProposedSubtask, taskKey?: string) => Promise<AgentRun>;
   dispatchAllTasks: (tasks: ProposedSubtask[], msgId?: string) => Promise<void>;
+  resumePipelineFromStage: (
+    tasks: ProposedSubtask[],
+    msgId: string,
+    fromStage: number
+  ) => Promise<void>;
   cancelAgent: (agentId: string) => Promise<void>;
+  startDevServer: (projectSlug: string) => Promise<void>;
+  stopDevServer: (projectSlug: string) => Promise<void>;
+  savePreset: (preset: WorkflowPreset) => Promise<void>;
+  deletePreset: (presetId: string) => Promise<void>;
+  addConsoleError: (err: Omit<ConsoleErrorEntry, 'ts'>) => void;
+  clearConsoleErrors: () => void;
   refreshClis: () => Promise<void>;
   refreshProjects: () => Promise<void>;
   saveProvider: (provider: ApiProviderConfig) => Promise<void>;
@@ -87,11 +107,25 @@ interface KnightStore {
 
 let listenersAttached = false;
 
+function deriveSlugFromPrompt(text: string): string {
+  const words = text
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 2)
+    .slice(0, 4);
+  if (words.length > 0) {
+    return words.join('-').slice(0, 36);
+  }
+  return `direct-${Date.now().toString(36).slice(-4)}`;
+}
+
 export const useKnightStore = create<KnightStore>((set, get) => ({
   initialized: false,
   activeTab: 'command',
   settings: null,
   apiProviders: [],
+  presets: [],
   discoveredClis: [],
   agents: [],
   selectedAgentId: null,
@@ -99,18 +133,23 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
   usage: null,
   sttStatus: null,
   previewPort: 0,
+  devServers: [],
 
   browserOpen: false,
   browserUrl: '',
   browserReloadKey: 0,
   autoReloadBrowser: true,
+  consoleErrors: [],
 
   commandPaletteOpen: false,
+  focusComposerTick: 0,
   sessions: [],
   activeSessionId: `session-${Date.now()}`,
 
   messages: [],
   chatLoading: false,
+  streamingReply: '',
+  streamingStatus: null,
   nowTick: Date.now(),
   activeProjectSlug: null,
   hiddenAgentIds: {},
@@ -127,10 +166,12 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
         initialized: true,
         settings: boot.settings,
         apiProviders: boot.apiProviders,
+        presets: boot.presets || [],
         discoveredClis: boot.discoveredClis,
         agents: boot.agents,
         usage: boot.usage,
         projects: boot.projects,
+        devServers: boot.devServers || [],
         sessions: loadedSessions,
         activeSessionId: firstSession ? firstSession.id : `session-${Date.now()}`,
         messages: firstSession ? firstSession.messages : [],
@@ -243,6 +284,43 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
 
         await listen<UsageSnapshot>('knight://usage-updated', (event) => {
           set({ usage: event.payload });
+        });
+
+        await listen<{ kind: string; text: string }>('knight://chat-stream', (event) => {
+          const { kind, text } = event.payload;
+          if (kind === 'reset') {
+            set({ streamingReply: '', streamingStatus: null });
+          } else if (kind === 'status') {
+            set({ streamingStatus: text || null });
+          } else if (kind === 'delta') {
+            set((s) => ({
+              streamingReply: s.streamingReply + text,
+              streamingStatus: null,
+            }));
+          }
+        });
+
+        await listen<DevServerInfo>('knight://dev-server-status', (event) => {
+          const info = event.payload;
+          set((s) => {
+            const exists = s.devServers.some((d) => d.projectSlug === info.projectSlug);
+            const next = exists
+              ? s.devServers.map((d) => (d.projectSlug === info.projectSlug ? info : d))
+              : [...s.devServers, info];
+            return { devServers: next };
+          });
+        });
+
+        await listen('knight://quick-focus', () => {
+          set((s) => ({
+            activeTab: 'command',
+            focusComposerTick: s.focusComposerTick + 1,
+          }));
+        });
+
+        await listen('knight://new-session', () => {
+          get().newSession();
+          set((s) => ({ focusComposerTick: s.focusComposerTick + 1 }));
         });
 
         setInterval(() => {
@@ -363,12 +441,13 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
       browserOpen: true,
       browserUrl: url,
       browserReloadKey: state.browserReloadKey + 1,
+      consoleErrors: [],
     })),
 
   closeBrowserPane: () => set({ browserOpen: false }),
 
   reloadBrowserPane: () =>
-    set((state) => ({ browserReloadKey: state.browserReloadKey + 1 })),
+    set((state) => ({ browserReloadKey: state.browserReloadKey + 1, consoleErrors: [] })),
 
   sendMessage: async (rawText: string, attachments?: ChatAttachment[]) => {
     const trimmed = rawText.trim();
@@ -424,6 +503,70 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
       return;
     }
 
+    // Direct 1:1 Sub-Agent pass-through mode (bypasses Knight LLM planner)
+    const curSettings = get().settings;
+    if (curSettings?.knightMode === 'direct') {
+      const folderAtt = cleanAttachments.find((a) => a.kind === 'folder');
+      const activeSlug = get().activeProjectSlug;
+      const workingDir = !activeSlug && folderAtt ? folderAtt.path : undefined;
+      const projectSlug = activeSlug || folderAtt?.name || deriveSlugFromPrompt(text);
+      const model = curSettings.defaultAgentModel || 'opus';
+
+      set((s) => ({
+        messages: [...s.messages, userMsg],
+        chatLoading: true,
+        streamingReply: '',
+        streamingStatus: `Starte ${model} direkt...`,
+      }));
+
+      try {
+        const agent = await get().dispatchTask({
+          role: 'Direct Agent',
+          prompt: text,
+          projectSlug,
+          provider: curSettings.defaultAgentProvider || 'claude',
+          model,
+          reasoningEffort: curSettings.defaultAgentReasoningEffort || undefined,
+          workingDir,
+          attachments: cleanAttachments.length > 0 ? cleanAttachments : undefined,
+        });
+
+        set((s) => ({
+          chatLoading: false,
+          streamingReply: '',
+          streamingStatus: null,
+          activeProjectSlug: agent.projectSlug || s.activeProjectSlug,
+          messages: [
+            ...s.messages,
+            {
+              id: `direct-${Date.now()}`,
+              role: 'assistant',
+              content: `Direkt an \`${agent.model}\` weitergegeben (\`${agent.projectSlug}\`).`,
+              timestamp: new Date().toISOString(),
+            },
+          ],
+        }));
+        await get().persistActiveSession();
+      } catch (err) {
+        set((s) => ({
+          chatLoading: false,
+          streamingReply: '',
+          streamingStatus: null,
+          messages: [
+            ...s.messages,
+            {
+              id: `err-${Date.now()}`,
+              role: 'assistant',
+              content: `Fehler beim direkten Start: ${String(err)}`,
+              timestamp: new Date().toISOString(),
+            },
+          ],
+        }));
+        await get().persistActiveSession();
+      }
+      return;
+    }
+
     const history = get()
       .messages.filter((m) => m.role === 'user' || m.role === 'assistant')
       .slice(-10)
@@ -432,6 +575,8 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
     set((s) => ({
       messages: [...s.messages, userMsg],
       chatLoading: true,
+      streamingReply: '',
+      streamingStatus: 'Knight denkt nach...',
     }));
 
     try {
@@ -461,6 +606,8 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
       set((s) => ({
         messages: [...s.messages, assistantMsg],
         chatLoading: false,
+        streamingReply: '',
+        streamingStatus: null,
         activeProjectSlug: firstTaskSlug || s.activeProjectSlug,
       }));
 
@@ -488,6 +635,8 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
     } catch (err) {
       set((s) => ({
         chatLoading: false,
+        streamingReply: '',
+        streamingStatus: null,
         messages: [
           ...s.messages,
           {
@@ -526,6 +675,7 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
       model,
       reasoningEffort,
       workingDir: task.workingDir,
+      attachments: task.attachments,
     });
     set((s) => ({
       selectedAgentId: agent.id,
@@ -596,9 +746,141 @@ export const useKnightStore = create<KnightStore>((set, get) => ({
     }
   },
 
+  resumePipelineFromStage: async (tasks, msgId, fromStage) => {
+    const resumePrefix =
+      'Fortsetzung nach Unterbrechung: Prüfe zuerst die bereits vorhandenen Dateien im Projektordner und stelle nur noch die fehlenden bzw. fehlerhaften Teile sauber fertig.\n\n';
+    const stageMap = new Map<number, { task: ProposedSubtask; idx: number }[]>();
+    tasks.forEach((task, idx) => {
+      const stage = task.stage ?? 1;
+      if (stage < fromStage) return;
+      const list = stageMap.get(stage) || [];
+      list.push({ task, idx });
+      stageMap.set(stage, list);
+    });
+
+    const sortedStages = Array.from(stageMap.keys()).sort((a, b) => a - b);
+
+    for (let sIdx = 0; sIdx < sortedStages.length; sIdx++) {
+      const stageNum = sortedStages[sIdx];
+      const group = stageMap.get(stageNum) || [];
+      const { dispatchedTaskAgents, agents, taskOverrides, settings } = get();
+
+      const launched: AgentRun[] = [];
+      const toLaunch: { task: ProposedSubtask; idx: number }[] = [];
+
+      for (const item of group) {
+        const key = `${msgId}-${item.idx}`;
+        const existingId = dispatchedTaskAgents[key];
+        const existing = existingId ? agents.find((a) => a.id === existingId) : undefined;
+        if (existing && existing.status === 'completed') {
+          continue;
+        }
+        const ov = taskOverrides[key];
+        const wasInterrupted =
+          existing &&
+          (existing.status === 'failed' ||
+            existing.status === 'cancelled' ||
+            existing.status === 'running');
+        const nextTask: ProposedSubtask = {
+          ...item.task,
+          provider: ov?.provider || item.task.provider || settings?.defaultAgentProvider,
+          model: ov?.model || item.task.model || settings?.defaultAgentModel,
+          reasoningEffort:
+            ov?.reasoningEffort ||
+            item.task.reasoningEffort ||
+            settings?.defaultAgentReasoningEffort ||
+            undefined,
+          prompt:
+            wasInterrupted && !item.task.prompt.startsWith('Fortsetzung nach Unterbrechung')
+              ? `${resumePrefix}${item.task.prompt}`
+              : item.task.prompt,
+        };
+        toLaunch.push({ task: nextTask, idx: item.idx });
+      }
+
+      if (toLaunch.length > 0) {
+        const res = await Promise.all(
+          toLaunch.map(({ task, idx }) => get().dispatchTask(task, `${msgId}-${idx}`))
+        );
+        launched.push(...res);
+      }
+
+      if (sIdx < sortedStages.length - 1 && launched.length > 0) {
+        const ids = launched.map((a) => a.id);
+        await new Promise<void>((resolve) => {
+          const timer = window.setInterval(() => {
+            const current = get().agents;
+            const allTerminal = ids.every((id) => {
+              const found = current.find((a) => a.id === id);
+              return (
+                found &&
+                found.status !== 'running' &&
+                found.status !== 'queued'
+              );
+            });
+            if (allTerminal) {
+              window.clearInterval(timer);
+              resolve();
+            }
+          }, 400);
+        });
+
+        const failedAny = ids.some((id) => {
+          const found = get().agents.find((a) => a.id === id);
+          return found && found.status !== 'completed';
+        });
+        if (failedAny) break;
+      }
+    }
+  },
+
   cancelAgent: async (agentId) => {
     await api.cancelSubagent(agentId);
   },
+
+  startDevServer: async (projectSlug) => {
+    const info = await api.startDevServer(projectSlug);
+    set((s) => {
+      const exists = s.devServers.some((d) => d.projectSlug === info.projectSlug);
+      const devServers = exists
+        ? s.devServers.map((d) => (d.projectSlug === info.projectSlug ? info : d))
+        : [...s.devServers, info];
+      return { devServers };
+    });
+    if (info.url) {
+      get().openInBrowserPane(info.url);
+    }
+  },
+
+  stopDevServer: async (projectSlug) => {
+    await api.stopDevServer(projectSlug);
+    set((s) => ({
+      devServers: s.devServers.map((d) =>
+        d.projectSlug === projectSlug ? { ...d, running: false } : d
+      ),
+    }));
+  },
+
+  savePreset: async (preset) => {
+    const presets = await api.saveWorkflowPreset(preset);
+    set({ presets });
+  },
+
+  deletePreset: async (presetId) => {
+    const presets = await api.deleteWorkflowPreset(presetId);
+    set({ presets });
+  },
+
+  addConsoleError: (err) =>
+    set((s) => {
+      const last = s.consoleErrors[s.consoleErrors.length - 1];
+      if (last && last.message === err.message) return s;
+      return {
+        consoleErrors: [...s.consoleErrors.slice(-14), { ...err, ts: Date.now() }],
+      };
+    }),
+
+  clearConsoleErrors: () => set({ consoleErrors: [] }),
 
   refreshClis: async () => {
     const clis = await api.scanClis();

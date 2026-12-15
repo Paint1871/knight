@@ -14,6 +14,7 @@ export interface KnightSettings {
   autoDispatch?: boolean;
   notificationsEnabled?: boolean;
   sttProvider: string;
+  knightMode?: 'orchestrator' | 'direct';
 }
 
 export interface ApiProviderConfig {
@@ -66,7 +67,10 @@ export interface AgentRun {
   cachedTokens?: number;
   outputTokens: number;
   estimatedCostUsd: number;
+  suggestedBrowser?: boolean;
   suggestBrowser?: boolean;
+  checkpointId?: string | null;
+  rolledBack?: boolean;
 }
 
 export interface UsageEntry {
@@ -103,9 +107,49 @@ export interface ProjectInfo {
   slug: string;
   path: string;
   hasIndexHtml: boolean;
+  hasPackageJson?: boolean;
+  hasMemory?: boolean;
   previewUrl: string | null;
   files: string[];
   modifiedAt: string | null;
+}
+
+export interface WorkflowPreset {
+  id: string;
+  name: string;
+  description: string;
+  promptTemplate: string;
+  provider?: string | null;
+  model?: string | null;
+  reasoningEffort?: string | null;
+}
+
+export interface DevServerInfo {
+  projectSlug: string;
+  url: string | null;
+  command: string;
+  running: boolean;
+  logs: string[];
+}
+
+export interface DiffLine {
+  kind: 'add' | 'del' | 'ctx';
+  text: string;
+}
+
+export interface FileDiff {
+  path: string;
+  status: 'added' | 'modified' | 'deleted';
+  additions: number;
+  deletions: number;
+  lines: DiffLine[];
+}
+
+export interface ConsoleErrorEntry {
+  message: string;
+  source?: string;
+  line?: number | null;
+  ts: number;
 }
 
 export interface SttProviderInfo {
@@ -134,11 +178,13 @@ export interface ChatSession {
 export interface BootstrapState {
   settings: KnightSettings;
   apiProviders: ApiProviderConfig[];
+  presets: WorkflowPreset[];
   discoveredClis: DiscoveredCli[];
   agents: AgentRun[];
   usage: UsageSnapshot;
   projects: ProjectInfo[];
   sessions: ChatSession[];
+  devServers: DevServerInfo[];
   previewPort: number;
   sttStatus: SttStatus;
 }
@@ -163,6 +209,7 @@ export interface ProposedSubtask {
   reasoningEffort?: string;
   stage?: number;
   workingDir?: string;
+  attachments?: ChatAttachment[];
 }
 
 export interface KnightAction {

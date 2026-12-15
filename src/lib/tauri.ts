@@ -5,12 +5,15 @@ import type {
   BootstrapState,
   ChatAttachment,
   ChatSession,
+  DevServerInfo,
   DiscoveredCli,
+  FileDiff,
   KnightChatResponse,
   KnightSettings,
   ProjectInfo,
   SttStatus,
   UsageSnapshot,
+  WorkflowPreset,
 } from '../types/knight';
 
 export async function getBootstrapState(): Promise<BootstrapState> {
@@ -69,6 +72,7 @@ export async function dispatchSubagent(request: {
   model: string;
   reasoningEffort?: string;
   workingDir?: string;
+  attachments?: ChatAttachment[];
 }): Promise<AgentRun> {
   return invoke('dispatch_subagent', { request });
 }
@@ -142,4 +146,40 @@ export async function saveSession(session: ChatSession): Promise<ChatSession[]> 
 
 export async function deleteSession(sessionId: string): Promise<ChatSession[]> {
   return invoke('delete_session', { sessionId });
+}
+
+export async function getAgentDiff(agentId: string): Promise<FileDiff[]> {
+  return invoke('get_agent_diff', { agentId });
+}
+
+export async function rollbackAgentCheckpoint(agentId: string): Promise<string> {
+  return invoke('rollback_agent_checkpoint', { agentId });
+}
+
+export async function startDevServer(projectSlug: string): Promise<DevServerInfo> {
+  return invoke('start_dev_server', { projectSlug });
+}
+
+export async function stopDevServer(projectSlug: string): Promise<void> {
+  return invoke('stop_dev_server', { projectSlug });
+}
+
+export async function listDevServers(): Promise<DevServerInfo[]> {
+  return invoke('list_dev_servers');
+}
+
+export async function readProjectMemory(projectSlug: string): Promise<string> {
+  return invoke('read_project_memory', { projectSlug });
+}
+
+export async function writeProjectMemory(projectSlug: string, content: string): Promise<void> {
+  return invoke('write_project_memory', { projectSlug, content });
+}
+
+export async function saveWorkflowPreset(preset: WorkflowPreset): Promise<WorkflowPreset[]> {
+  return invoke('save_workflow_preset', { preset });
+}
+
+export async function deleteWorkflowPreset(presetId: string): Promise<WorkflowPreset[]> {
+  return invoke('delete_workflow_preset', { presetId });
 }

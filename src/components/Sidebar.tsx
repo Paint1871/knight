@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import {
   Activity,
+  BookOpen,
   Bot,
   ChevronRight,
   Command,
@@ -8,17 +9,21 @@ import {
   FileCode2,
   FolderOpen,
   Globe,
+  Loader2,
   MessageSquare,
+  Play,
   Plus,
   RefreshCw,
   Search,
   Settings,
+  Square,
   X,
 } from 'lucide-react';
 import { openProjectFolder, readProjectFile } from '../lib/tauri';
 import { useKnightStore } from '../store/knightStore';
 import type { NavTab } from '../types/knight';
 import { FilePreviewModal } from './FilePreviewModal';
+import { ProjectMemoryModal } from './ProjectMemoryModal';
 
 const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Command }[] = [
   { id: 'command', label: 'Command', icon: Command },
@@ -36,7 +41,6 @@ export function Sidebar() {
     projects,
     refreshProjects,
     openInBrowserPane,
-    settings,
     activeProjectSlug,
     setActiveProjectSlug,
     setSelectedAgentId,
@@ -50,9 +54,14 @@ export function Sidebar() {
     switchSession,
     deleteSession,
     setCommandPaletteOpen,
+    devServers,
+    startDevServer,
+    stopDevServer,
   } = useKnightStore();
 
   const [expandedProjects, setExpandedProjects] = useState<Record<string, boolean>>({});
+  const [startingDevSlug, setStartingDevSlug] = useState<string | null>(null);
+  const [memorySlug, setMemorySlug] = useState<string | null>(null);
   const [previewFile, setPreviewFile] = useState<{
     slug: string;
     relPath: string;
@@ -114,11 +123,10 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => setCommandPaletteOpen(true)}
-              title="Command Palette (⌘K)"
-              className="flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] text-[10.5px] font-mono text-zinc-400 hover:text-white transition"
+              title="Suche / Command Palette (⌘K)"
+              className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-200 hover:bg-white/[0.05] transition"
             >
-              <Search className="w-2.5 h-2.5" />
-              <span>⌘K</span>
+              <Search className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
@@ -247,6 +255,8 @@ export function Sidebar() {
                 ).length;
                 const isExpanded = !!expandedProjects[p.slug];
                 const isFocused = activeProjectSlug === p.slug;
+                const devSrv = devServers.find((d) => d.projectSlug === p.slug && d.running);
+                const isStartingDev = startingDevSlug === p.slug;
 
                 return (
                   <div key={p.slug} className="space-y-0.5">
@@ -282,18 +292,64 @@ export function Sidebar() {
                       <div className="flex items-center gap-0.5 shrink-0">
                         <button
                           type="button"
+                          onClick={() => setMemorySlug(p.slug)}
+                          title="Projekt-Memory (KNIGHT.md)"
+                          className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-white/10 text-zinc-400 hover:text-white transition"
+                        >
+                          <BookOpen className="w-3 h-3" />
+                        </button>
+                        {p.hasPackageJson && (
+                          <button
+                            type="button"
+                            disabled={isStartingDev}
+                            onClick={async () => {
+                              if (devSrv) {
+                                await stopDevServer(p.slug);
+                              } else {
+                                setStartingDevSlug(p.slug);
+                                try {
+                                  await startDevServer(p.slug);
+                                } catch (err) {
+                                  console.error(err);
+                                } finally {
+                                  setStartingDevSlug(null);
+                                }
+                              }
+                            }}
+                            title={
+                              devSrv
+                                ? `Dev-Server stoppen (${devSrv.url || devSrv.command})`
+                                : 'Dev-Server starten & im Browser öffnen'
+                            }
+                            className={`p-1 rounded hover:bg-white/10 transition ${
+                              devSrv
+                                ? 'text-white opacity-100'
+                                : 'opacity-0 group-hover:opacity-100 text-zinc-400 hover:text-white'
+                            }`}
+                          >
+                            {isStartingDev ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : devSrv ? (
+                              <Square className="w-3 h-3 fill-current" />
+                            ) : (
+                              <Play className="w-3 h-3" />
+                            )}
+                          </button>
+                        )}
+                        <button
+                          type="button"
                           onClick={() => openProjectFolder(p.slug).catch(console.error)}
                           title="Ordner öffnen"
                           className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-white/10 text-zinc-400 hover:text-white transition"
                         >
                           <FolderOpen className="w-3 h-3" />
                         </button>
-                        {p.previewUrl && (
+                        {(devSrv?.url || p.previewUrl) && (
                           <button
                             type="button"
-                            onClick={() => openInBrowserPane(p.previewUrl!)}
+                            onClick={() => openInBrowserPane((devSrv?.url || p.previewUrl)!)}
                             title="Im In-App-Browser öffnen"
-                            className="opacity-60 group-hover:opacity-100 p-1 rounded hover:bg-white/10 text-zinc-300 hover:text-white transition"
+                            className="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-white/10 text-zinc-400 hover:text-white transition"
                           >
                             <Globe className="w-3 h-3" />
                           </button>
@@ -409,11 +465,6 @@ export function Sidebar() {
             )}
           </div>
         </div>
-
-        {/* Footer Root Path */}
-        <div className="p-3 border-t border-white/[0.08] text-[11px] text-zinc-500 truncate font-mono">
-          {settings?.projectsRoot || '~/Knight Projects'}
-        </div>
       </aside>
 
       {previewFile && (
@@ -422,6 +473,13 @@ export function Sidebar() {
           relPath={previewFile.relPath}
           content={previewFile.content}
           onClose={() => setPreviewFile(null)}
+        />
+      )}
+
+      {memorySlug && (
+        <ProjectMemoryModal
+          projectSlug={memorySlug}
+          onClose={() => setMemorySlug(null)}
         />
       )}
     </>

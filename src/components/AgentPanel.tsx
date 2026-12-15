@@ -1,7 +1,8 @@
-import { Bot, Globe, Play, Square, Terminal } from 'lucide-react';
+import { Bot, FileDiff, Globe, Play, Square, Terminal } from 'lucide-react';
 import { useState } from 'react';
 import { formatCompactNumber, formatDurationMs } from '../lib/format';
 import { useKnightStore } from '../store/knightStore';
+import { DiffModal } from './DiffModal';
 
 export function AgentPanel() {
   const {
@@ -18,6 +19,7 @@ export function AgentPanel() {
   const [quickRole, setQuickRole] = useState('Builder Agent');
   const [quickSlug, setQuickSlug] = useState('demo-site');
   const [quickPrompt, setQuickPrompt] = useState('');
+  const [diffOpen, setDiffOpen] = useState(false);
 
   const activeAgent =
     agents.find((a) => a.id === selectedAgentId) || agents[0] || null;
@@ -201,6 +203,18 @@ export function AgentPanel() {
                       Stop
                     </button>
                   )}
+                  {activeAgent.checkpointId &&
+                    activeAgent.status !== 'running' &&
+                    activeAgent.status !== 'queued' && (
+                      <button
+                        type="button"
+                        onClick={() => setDiffOpen(true)}
+                        className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-white/15 bg-white/[0.05] hover:bg-white/[0.1] text-[12px] text-zinc-200 transition"
+                      >
+                        <FileDiff className="w-3.5 h-3.5" />
+                        Diff &amp; Rollback
+                      </button>
+                    )}
                   {activeAgent.previewUrl && (
                     <button
                       onClick={() => openInBrowserPane(activeAgent.previewUrl!)}
@@ -232,6 +246,15 @@ export function AgentPanel() {
           )}
         </div>
       </div>
+      {diffOpen && activeAgent && (
+        <DiffModal
+          agentId={activeAgent.id}
+          role={activeAgent.role}
+          projectSlug={activeAgent.projectSlug}
+          rolledBack={activeAgent.rolledBack}
+          onClose={() => setDiffOpen(false)}
+        />
+      )}
     </div>
   );
 }
